@@ -210,10 +210,21 @@
     if (state.ticker) { clearInterval(state.ticker); state.ticker = null; }
   }
 
+  function timedMode() {
+    var el = document.getElementById('timed');
+    return !el || el.checked;
+  }
+
   function startTimer(seconds) {
     stopTimer();
-    var total = Math.max(1, seconds || 5) * 1000;
     state.started = Date.now();
+    if (!timedMode()) {
+      // relaxed mode: no countdown, no timeout — time still recorded in ms
+      ui.timer.className = 'timerbar';
+      ui.timer.style.width = '100%';
+      return;
+    }
+    var total = Math.max(1, seconds || 5) * 1000;
     state.deadline = state.started + total;
     ui.timer.className = 'timerbar';
     ui.timer.style.width = '100%';
@@ -244,6 +255,7 @@
     ui.pos.textContent = (state.order.length ? state.at + 1 : 0) + ' / ' + state.order.length;
     ui.category.textContent = drill.category;
     ui.type.textContent = drill.type.replace('_', ' ');
+    ui.type.classList.toggle('hidden', drill.type === drill.category);
     ui.count.classList.toggle('hidden', !(drill.count > 1));
     ui.count.textContent = 'seen ' + drill.count + '×';
     if (drill.type === 'blunder_check') {

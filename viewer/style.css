@@ -56,8 +56,10 @@ button.ghost { background: transparent; color: var(--muted); }
 
 /* ------------------------------------------------------------------ layout */
 
+:root { --board-size: clamp(280px, calc(100vh - 265px), 560px); }
+
 #app {
-  display: grid; grid-template-columns: minmax(320px, 560px) minmax(280px, 1fr);
+  display: grid; grid-template-columns: minmax(300px, var(--board-size)) minmax(280px, 1fr);
   gap: 24px; padding: 20px; align-items: start; max-width: 1180px; margin: 0 auto;
 }
 @media (max-width: 860px) { #app { grid-template-columns: 1fr; } }
@@ -86,7 +88,7 @@ button.ghost { background: transparent; color: var(--muted); }
 
 /* ------------------------------------------------------------------- board */
 
-.boardwrap { position: relative; width: 100%; max-width: 560px; }
+.boardwrap { position: relative; width: 100%; max-width: var(--board-size); }
 .cb-board { width: 100%; height: auto; display: block; border-radius: var(--radius); }
 .cb-sq.light { fill: var(--sq-light); }
 .cb-sq.dark { fill: var(--sq-dark); }
@@ -166,3 +168,9 @@ kbd {
   background: var(--panel-2); border: 1px solid var(--line); border-bottom-width: 2px;
   border-radius: 4px; padding: 0 5px; font-family: inherit; font-size: 11px;
 }
+
+.timed-toggle {
+  display: inline-flex; align-items: center; gap: 5px; color: var(--muted);
+  font-size: 13px; cursor: pointer; user-select: none; margin-right: 4px;
+}
+.timed-toggle input { accent-color: var(--accent); }
