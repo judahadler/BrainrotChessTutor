@@ -439,6 +439,93 @@ def _categories(summary: dict[str, Any]) -> list[str]:
     return out
 
 
+def _line_sentence(color: str, row: dict[str, Any], min_trigger_n: int = 5) -> str:
+    """One narrated sentence for an ``opening_lines`` entry.
+
+    The user asked for prose, not another table: "you typically play X, but you
+    panic when they play abc — N times". Everything in the sentence is a stored
+    count; nothing is rounded into a claim the data doesn't carry.
+    """
+    label = row.get("name") or row.get("eco") or "this line"
+    bits = [f"As {color} you play the **{label}**"]
+    if row.get("eco") and row.get("name"):
+        bits[0] += f" ({row['eco']})"
+    tail = f" ({plural(row['n_games'], 'game')}"
+    if row.get("score") is not None:
+        tail += f", scoring {pct(row['score'])}"
+    bits.append(tail + ").")
+    trig = row.get("trigger")
+    if trig:
+        # n_after is the games in which the opponent actually played the trigger,
+        # which is often fewer than n_games — saying "4 of 30" there would be a
+        # different (and wrong) claim, so the denominator is spelled out.
+        where = ("" if trig["n_after"] >= row["n_games"]
+                 else f" — {trig['n_after']} of those games")
+        bits.append(
+            f" Your trouble starts when they play **{trig['san']}**{where}: "
+            f"you've gone wrong within the next few moves "
+            f"{trig['n_errors']} of {trig['n_after']} times "
+            f"({pct(trig['error_rate'])})."
+        )
+        urls = trig.get("example_urls") or []
+    elif not row.get("n_errors"):
+        bits.append(
+            " No panic point here: you don't go wrong within a few moves of "
+            "this line in any of these games."
+        )
+        urls = []
+    else:
+        bits.append(
+            f" You go wrong within a few moves of leaving this line in "
+            f"{row['n_errors']} of {row['n_games']} games, but no single opponent "
+            f"move you faced {min_trigger_n}+ times explains it — so none is named."
+        )
+        urls = row.get("example_urls") or []
+    if urls:
+        links = ", ".join(f"[game {i + 1}]({u})" for i, u in enumerate(urls[:3]))
+        bits.append(f" Example games: {links}.")
+    return "".join(bits)
+
+
+def _opening_lines(summary: dict[str, Any]) -> list[str]:
+    """The narrative "Your openings" subsection — sentences first, table after."""
+    o = summary.get("opening_lines") or {}
+    min_trigger_n = o.get("min_trigger_n", 5)
+    rows_by_color = {c: (o.get(c) or []) for c in COLORS}
+    if not any(rows_by_color.values()):
+        return []
+    window = o.get("error_window_plies", 8)
+    out = [
+        "## Your openings", "",
+        f"Your own most-played lines (≥ {o.get('min_games', 5)} games), worst first. "
+        f"A *panic point* is the opponent move after which your own mistake/blunder "
+        f"rate over the next {window} plies is highest; it is only named when you "
+        f"faced it at least {o.get('min_trigger_n', 5)} times.", "",
+    ]
+    for color in COLORS:
+        rows = rows_by_color[color]
+        if not rows:
+            out += [f"*No {color} line reached {o.get('min_games', 5)} games.*", ""]
+            continue
+        for row in rows:
+            out += [f"- {_line_sentence(color, row, min_trigger_n)}", ""]
+    table_rows = []
+    for color in COLORS:
+        for row in rows_by_color[color]:
+            trig = row.get("trigger") or {}
+            table_rows.append([
+                color, f"`{row['line_san']}`", row.get("eco") or DASH,
+                str(row["n_games"]), pct(row.get("score"), 1),
+                secs(row.get("avg_clock_after")),
+                trig.get("san") or DASH,
+                (f"{trig['n_errors']}/{trig['n_after']} ({pct(trig['error_rate'])})"
+                 if trig else DASH),
+            ])
+    out += table(["color", "line", "eco", "games", "score", "clock after line",
+                  "panic point", "went wrong"], table_rows)
+    return out
+
+
 def _openings(summary: dict[str, Any]) -> list[str]:
     o = summary.get("openings") or {}
     out = ["## Your opening tree", "",
@@ -510,6 +597,7 @@ def render(summary: dict[str, Any], n_snapshots: int = 0) -> str:
     lines += _sessions(summary)
     lines += _premoves(summary)
     lines += _categories(summary)
+    lines += _opening_lines(summary)
     lines += _openings(summary)
     lines += _recurrence(summary)
     lines += _conversion(summary)

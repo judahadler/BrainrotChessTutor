@@ -20,8 +20,10 @@
     <span class="stat"><b id="stat-acc">–</b> session</span>
   </div>
   <div class="controls">
-    <label class="timed-toggle" title="Untick to practice without the countdown (bullet habit says: leave it on)">
-      <input type="checkbox" id="timed" checked> timed
+    <!-- Default OFF: practice is untimed. Ticking this adds the bullet clock —
+         and even then the clock only starts when YOU start the drill. -->
+    <label class="timed-toggle" title="Add the bullet countdown. Off = untimed practice; nothing ever happens on its own.">
+      <input type="checkbox" id="bullet"> bullet mode
     </label>
     <label class="sr-only" for="filter">Category filter</label>
     <select id="filter" title="Filter by category"><option value="all">all categories</option></select>
@@ -39,6 +41,9 @@
       <span id="chip-turn" class="turn">–</span>
       <span id="chip-count" class="chip subtle hidden">seen 1×</span>
     </div>
+    <!-- opening_context is an additive field (docs/SCHEMAS.md 2026-07-28b); older
+         drills.json files simply do not have it and this line stays hidden. -->
+    <div id="opening" class="opening hidden"></div>
     <div id="timer" class="timer"><div id="timerbar" class="timerbar"></div></div>
     <!-- Directly under the timer, ABOVE the board: a 2-second yes/no drill whose
          buttons sit below a full-height board is a 2-second drill you have to
@@ -47,8 +52,19 @@
       <button type="button" class="bc yes" data-answer="yes">YES — something hangs <kbd>y</kbd></button>
       <button type="button" class="bc no" data-answer="no">NO — all safe <kbd>n</kbd></button>
     </div>
-    <div id="board" class="boardwrap"></div>
+    <!-- The gate overlay is a SIBLING of #board: createBoard() clears #board's
+         innerHTML, so anything parked inside it would be destroyed. -->
+    <div class="boardstack">
+      <div id="board" class="boardwrap"></div>
+      <div id="gate" class="gate hidden">
+        <button id="btn-start" type="button" class="gate-btn">ready — click or press <kbd>space</kbd></button>
+        <div id="gate-replay" class="gate-sub hidden">press <kbd>p</kbd> to replay the run-in</div>
+      </div>
+    </div>
     <div id="prompt" class="prompt">loading…</div>
+    <div class="promptrow">
+      <button id="btn-show" type="button" class="ghost hidden" title="Reveal the answer (space)">show answer <kbd>space</kbd></button>
+    </div>
   </section>
 
   <section class="right">
@@ -67,8 +83,9 @@
 
 <footer class="footer">
   <span id="genline">–</span>
-  <span class="keys">keys: <kbd>n</kbd> next · <kbd>←</kbd> <kbd>→</kbd> navigate · <kbd>r</kbd> retry ·
-    during a blunder check <kbd>y</kbd>/<kbd>n</kbd> answer yes/no · any key skips the run-in</span>
+  <span class="keys">keys: <kbd>space</kbd> start the drill, then show the answer · <kbd>p</kbd> replay the run-in ·
+    <kbd>n</kbd> next · <kbd>←</kbd> <kbd>→</kbd> navigate · <kbd>r</kbd> retry ·
+    during a live blunder check <kbd>y</kbd>/<kbd>n</kbd> answer yes/no</span>
 </footer>
 
 <script src="vendor/chess.js"></script>

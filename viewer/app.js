@@ -8,6 +8,15 @@
  * There is no engine in the browser. Every verdict comes from the drill's
  * precomputed `graded_moves`; a move that isn't in there is reported as
  * "not analyzed" and the drill keeps running — it is never called wrong.
+ *
+ * PACING (docs/SCHEMAS.md, "Addendum: pacing + opening context 2026-07-28b").
+ * The runner never does anything to you that you did not ask for:
+ *   - untimed by default; "bullet mode" is an opt-in checkbox
+ *   - every drill stops at a READY GATE after the run-in and holds there
+ *   - a bullet timeout scores a miss but NEVER reveals the answer
+ *   - the answer appears only when you play a move or explicitly ask for it
+ * Phases: idle -> runin -> gated -> active -> done. Nothing is recorded before
+ * `active`, so a drill you looked at and skipped past leaves no trace.
  */
 (function () {
   'use strict';
@@ -23,6 +32,9 @@
     pos: $('stat-pos'), streak: $('stat-streak'), acc: $('stat-acc'),
     filter: $('filter'), prev: $('btn-prev'), next: $('btn-next'), exportBtn: $('btn-export'),
     category: $('chip-category'), type: $('chip-type'), turn: $('chip-turn'), count: $('chip-count'),
+    opening: $('opening'),
+    bullet: $('bullet'), gate: $('gate'), startBtn: $('btn-start'),
+    gateReplay: $('gate-replay'), showBtn: $('btn-show'),
     timer: $('timerbar'), prompt: $('prompt'), bc: $('bc-buttons'),
     verdict: $('verdict'), reveal: $('reveal'), lines: $('lines'), played: $('played'),
     explainH: $('explain-h'), explain: $('explain'), sources: $('sources'),
@@ -33,7 +45,7 @@
     payload: { drills: [] },
     order: [],          // indices into payload.drills, filtered + ordered
     at: 0,              // position within order
-    phase: 'idle',      // idle | runin | active | done
+    phase: 'idle',      // idle | runin | gated | active | done
     started: 0,
     deadline: 0,
     ticker: null,
@@ -42,6 +54,8 @@
     session: { pass: 0, total: 0 },
     bcChoice: null,
     skipRunIn: null,    // set during `runin`; any input calls it to jump ahead
+    scored: false,      // this rep has already produced exactly one attempt
+    timedOut: false,    // bullet clock expired; rep is a miss but still playable
   };
 
   var board = null;
@@ -194,10 +208,21 @@
     return 2;
   }
 
+  /* `opening_context` is additive (schema addendum 2026-07-28b). Older
+     drills.json files predate it entirely, so every read is feature-detected
+     and everything about it degrades to "not shown". */
+  function openingOf(drill) {
+    var oc = drill && drill.opening_context;
+    return oc && typeof oc === 'object' ? oc : null;
+  }
+
+  var OPENING_FILTER = '__opening';
+
   function rebuildOrder() {
     var want = ui.filter.value;
     var idx = [];
     state.payload.drills.forEach(function (d, i) {
+      if (want === OPENING_FILTER) { if (openingOf(d)) idx.push(i); return; }
       if (want === 'all' || d.category === want || d.type === want) idx.push(i);
     });
     idx.sort(function (a, b) {
@@ -213,7 +238,11 @@
     state.payload.drills.forEach(function (d) { seen[d.category] = (seen[d.category] || 0) + 1; });
     var types = {};
     state.payload.drills.forEach(function (d) { types[d.type] = (types[d.type] || 0) + 1; });
+    var nOpening = state.payload.drills.filter(openingOf).length;
     var html = '<option value="all">all categories (' + state.payload.drills.length + ')</option>';
+    if (nOpening) {
+      html += '<option value="' + OPENING_FILTER + '">has opening context (' + nOpening + ')</option>';
+    }
     Object.keys(types).sort().forEach(function (t) {
       html += '<option value="' + escapeHtml(t) + '">type: ' + escapeHtml(t) +
               ' (' + types[t] + ')</option>';
@@ -231,9 +260,29 @@
     if (state.ticker) { clearInterval(state.ticker); state.ticker = null; }
   }
 
-  function timedMode() {
-    var el = document.getElementById('timed');
-    return !el || el.checked;
+  /* Bullet mode is OPT-IN and remembered. Missing checkbox (or a stripped-down
+     host page) means untimed — the safe direction: nothing auto-happens. */
+  var BULLET_KEY = 'brainrotchess.bullet';
+
+  function bulletMode() {
+    return !!(ui.bullet && ui.bullet.checked);
+  }
+
+  function loadBulletPref() {
+    var on = false;
+    try { on = window.localStorage.getItem(BULLET_KEY) === '1'; } catch (e) { /* best effort */ }
+    if (ui.bullet) ui.bullet.checked = on;
+    return on;
+  }
+
+  function saveBulletPref() {
+    try { window.localStorage.setItem(BULLET_KEY, bulletMode() ? '1' : '0'); }
+    catch (e) { /* Safari private mode / file:// — the session still works */ }
+  }
+
+  function resetTimerBar(idle) {
+    ui.timer.className = 'timerbar' + (idle ? ' idle' : '');
+    ui.timer.style.width = '100%';
   }
 
   // keepStart: reuse the original state.started so the recorded ms still covers
@@ -248,10 +297,10 @@
     stopTimer();
     var token = state.runToken;
     if (!keepStart || !state.started) state.started = Date.now();
-    if (!timedMode()) {
-      // relaxed mode: no countdown, no timeout — time still recorded in ms
-      ui.timer.className = 'timerbar';
-      ui.timer.style.width = '100%';
+    if (!bulletMode()) {
+      // untimed practice: no countdown, no timeout, ever. Time is still
+      // recorded in ms so the stats stay comparable across modes.
+      resetTimerBar(true);
       return;
     }
     var total = Math.max(1, seconds || 5) * 1000;
@@ -259,15 +308,14 @@
     // predate the position appearing on screen
     var deadline = Date.now() + total;
     state.deadline = deadline;
-    ui.timer.className = 'timerbar';
-    ui.timer.style.width = '100%';
+    resetTimerBar();
     state.ticker = setInterval(function () {
       if (token !== state.runToken || state.phase !== 'active') { stopTimer(); return; }
       var left = deadline - Date.now();
       var frac = Math.max(0, left / total);
       ui.timer.style.width = (frac * 100).toFixed(1) + '%';
       ui.timer.className = 'timerbar' + (frac < 0.34 ? (frac < 0.15 ? ' out' : ' low') : '');
-      if (left <= 0) { stopTimer(); finish('timeout', null, 'timeout'); }
+      if (left <= 0) { stopTimer(); onTimeExpired(); }
     }, 50);
   }
 
@@ -299,6 +347,28 @@
     }
     ui.prev.disabled = state.at <= 0;
     ui.next.disabled = state.at >= state.order.length - 1;
+  }
+
+  /* "Scandinavian Defense — you've reached this 14× and gone wrong 5× after Nc3."
+     Every clause is optional: a record with only a name still gets a line, and a
+     record with no opening_context at all gets nothing. */
+  function renderOpeningContext(drill) {
+    var oc = openingOf(drill);
+    if (!oc) { ui.opening.classList.add('hidden'); ui.opening.innerHTML = ''; return; }
+    var title = oc.name || oc.eco || 'Opening';
+    if (oc.name && oc.eco) title = oc.name + ' (' + oc.eco + ')';
+    var parts = [];
+    if (oc.n_reached != null) parts.push("you've reached this " + oc.n_reached + '×');
+    if (oc.n_errors != null) {
+      parts.push((parts.length ? 'and ' : "you've ") + 'gone wrong ' + oc.n_errors + '×');
+    }
+    var sentence = parts.join(' ');
+    if (sentence && oc.trigger_san) sentence += ' after ' + oc.trigger_san;
+    var html = '<b>' + escapeHtml(title) + '</b>';
+    if (sentence) html += ' — ' + escapeHtml(sentence) + '.';
+    if (oc.line_san) html += ' <span class="hint">' + escapeHtml(oc.line_san) + '</span>';
+    ui.opening.innerHTML = html;
+    ui.opening.classList.remove('hidden');
   }
 
   function hideReveal() {
@@ -366,6 +436,8 @@
     state.runToken += 1;
     state.phase = 'idle';
     state.skipRunIn = null;
+    ui.showBtn.classList.add('hidden');
+    ui.gate.classList.add('hidden');
   }
 
   function show(at) {
@@ -374,42 +446,49 @@
     var drill = current();
     if (!drill) {
       ui.prompt.textContent = 'no drills match this filter.';
+      ui.opening.classList.add('hidden');
       return;
     }
-    var token = state.runToken;
     state.phase = 'runin';
     state.bcChoice = null;
+    state.scored = false;
+    state.timedOut = false;
+    state.started = 0;
     hideReveal();
     ui.bc.classList.add('hidden');
     renderHead(drill);
-    ui.timer.className = 'timerbar';
-    ui.timer.style.width = '100%';
+    renderOpeningContext(drill);
+    resetTimerBar(!bulletMode());
     board.setMode('idle');
     board.clearMarks();
-    ui.prompt.className = 'prompt';
-    ui.prompt.textContent = (drill.prev_plies || []).length ? 'watch…' : 'ready';
+    runIn(drill, state.runToken);
+  }
 
-    var startFen = (drill.prev_plies || []).length ? drill.prev_fen : drill.fen;
-    board.setPosition(startFen, { orientation: orientationFor(drill) });
+  /* Play the lead-up plies and stop. The run-in ENDS on the position the drill
+     is about and holds there — it never flows straight into a live clock. */
+  function runIn(drill, token) {
+    if (token !== state.runToken) return;
+    state.phase = 'runin';
+    ui.gate.classList.add('hidden');
+    ui.prompt.className = 'prompt';
 
     var moves = (drill.prev_plies || []).slice();
+    var startFen = moves.length ? drill.prev_fen : drill.fen;
+    board.setPosition(startFen, { orientation: orientationFor(drill) });
+    if (!moves.length) { gate(drill, token); return; }
+
+    ui.prompt.textContent = 'watch… (click or press any key to skip)';
+    // skipping jumps to the gate, not into a live drill: cutting the animation
+    // short must never cost you the moment to actually look at the position
+    state.skipRunIn = function () { gate(drill, token); };
     var step = function (i) {
       if (token !== state.runToken || state.phase !== 'runin') return;  // navigated away / skipped
-      if (i >= moves.length) { begin(drill, token); return; }
+      if (i >= moves.length) { gate(drill, token); return; }
       board.playMove(moves[i], { animate: true }).then(function () {
         setTimeout(function () { step(i + 1); }, RUN_IN_MS - 180);
       });
     };
-    if (moves.length) {
-      // any click or keypress cuts the animation short and starts the drill on
-      // a full, fresh clock — watching the same three plies again is not the
-      // skill being trained
-      state.skipRunIn = function () { begin(drill, token); };
-      ui.prompt.textContent = 'watch… (click or press any key to skip)';
-      setTimeout(function () { step(0); }, 350);
-    } else {
-      begin(drill, token);
-    }
+    setTimeout(function () { step(0); }, 350);
   }
 
   /* True when a run-in was pending and has just been skipped. */
@@ -421,12 +500,44 @@
     return true;
   }
 
-  function begin(drill, token) {
+  /* THE READY GATE. Landing here costs nothing and starts nothing: no clock, no
+     recorded attempt, no interactive board. The drill exists only once the user
+     says go. */
+  function gate(drill, token) {
     if (token !== state.runToken || state.phase !== 'runin') return;
     state.skipRunIn = null;
     // authoritative: the drill FEN, not whatever the run-in ended on
     board.setPosition(drill.fen, { orientation: orientationFor(drill), keepMarks: true });
+    board.setMode('idle');
+    state.phase = 'gated';
+    ui.bc.classList.add('hidden');
+    ui.showBtn.classList.add('hidden');
+    resetTimerBar(!bulletMode());
+    var replayable = (drill.prev_plies || []).length > 0;
+    ui.gateReplay.classList.toggle('hidden', !replayable);
+    ui.gate.classList.remove('hidden');
+    ui.prompt.className = 'prompt gate';
+    ui.prompt.textContent = 'ready — click or press space' +
+      (bulletMode() ? ' (the ' + Math.max(1, drill.timer_seconds || 5) + 's clock starts then)' : '') +
+      (replayable ? ' · p replays' : '');
+  }
+
+  /* Re-watch the lead-up without leaving the gate. */
+  function replayRunIn() {
+    if (state.phase !== 'gated') return false;
+    var drill = current();
+    if (!drill || !(drill.prev_plies || []).length) return false;
+    runIn(drill, state.runToken);
+    return true;
+  }
+
+  /* The one and only way a drill goes live. */
+  function startGated() {
+    if (state.phase !== 'gated') return false;
+    var drill = current();
+    if (!drill) return false;
     state.phase = 'active';
+    ui.gate.classList.add('hidden');
     ui.prompt.className = 'prompt alive';
     if (drill.type === 'blunder_check') {
       ui.prompt.textContent = 'That move has been played. Is anything of yours hanging?';
@@ -439,7 +550,39 @@
       ui.prompt.textContent = 'Find the move.';
       board.setMode('move');
     }
+    ui.showBtn.classList.remove('hidden');
     startTimer(drill.timer_seconds);
+    return true;
+  }
+
+  /* Bullet clock expired. The rep is a miss — and that is ALL that happens. The
+     position stays live, the answer stays hidden, and the user decides when (or
+     whether) to look at it. */
+  function onTimeExpired() {
+    if (state.phase !== 'active' || state.timedOut) return;
+    stopTimer();
+    state.timedOut = true;
+    ui.timer.className = 'timerbar out';
+    ui.timer.style.width = '0%';
+    scoreRep('timeout', null);
+    ui.prompt.className = 'prompt expired';
+    ui.prompt.textContent = "time's up — marked as a miss. keep trying, or press space for the answer.";
+    notice("time's up — marked as a miss. keep trying, or press space for the answer.", 'warn');
+  }
+
+  /* Explicit "show me". Reveal is never automatic; this is the only path to the
+     answer that does not involve playing a move. */
+  function revealAnswer() {
+    if (state.phase !== 'active') return false;
+    var drill = current();
+    if (!drill) return false;
+    stopTimer();
+    // a rep you gave up on is a miss — unless the clock already scored it
+    scoreRep(state.timedOut ? 'timeout' : 'fail', null);
+    conclude(drill, state.timedOut ? 'timeout' : 'fail', 'timeout', null,
+             state.timedOut ? 'Out of time' : 'Answer shown',
+             state.timedOut ? null : 'You asked for the answer — counted as a miss.');
+    return true;
   }
 
   function onMove(move) {
@@ -472,8 +615,10 @@
     ui.bc.classList.add('hidden');
     board.setMode('square');
     // a fresh budget for the follow-up: answering "yes" on the last tick of the
-    // 2s yes/no timer used to leave no time at all to point at the piece
-    startTimer(BLUNDER_CHECK_FOLLOWUP_SECONDS, true);
+    // 2s yes/no timer used to leave no time at all to point at the piece.
+    // Once the clock has already expired the rep is banked — re-arming it would
+    // only re-punish a miss that was already counted.
+    if (!state.timedOut) startTimer(BLUNDER_CHECK_FOLLOWUP_SECONDS, true);
   }
 
   function onSquare(square) {
@@ -484,22 +629,15 @@
     finish(hit ? 'pass' : 'fail', null, hit ? 'best' : 'mistake', square);
   }
 
-  function finish(result, moveUci, verdict, label) {
-    // Only a LIVE drill can produce an attempt. Anything that arrives while the
-    // run-in is still playing, after the drill was already answered, or from a
-    // stale callback belonging to a drill the user navigated away from, is
-    // dropped — it must not reach Progress and must not move the counters.
-    if (state.phase !== 'active') return;
-    var drillNow = current();
-    if (!drillNow) return;
-    stopTimer();
-    state.phase = 'done';
-    var drill = drillNow;
-    board.setMode('idle');
-    ui.bc.classList.add('hidden');
-    ui.prompt.className = 'prompt';
-    // the prompt was still asking a question that had already been answered
-    ui.prompt.textContent = 'answered — n for next';
+  /* Exactly one attempt per rep, ever. A bullet timeout scores the rep the
+     moment the clock dies; whatever the user does afterwards — keep trying,
+     play a move, ask for the answer — must not write a second attempt or move
+     the counters again. */
+  function scoreRep(result, moveUci) {
+    if (state.scored) return;
+    var drill = current();
+    if (!drill) return;
+    state.scored = true;
 
     if (result === 'pass') { state.streak += 1; } else { state.streak = 0; }
     state.session.total += 1;
@@ -507,12 +645,54 @@
     ui.streak.textContent = state.streak;
     ui.acc.textContent = state.session.pass + '/' + state.session.total;
 
+    Progress.record({
+      drill_id: drill.id,
+      ts: new Date().toISOString(),
+      result: result,
+      move_uci: moveUci || null,
+      ms: elapsedMs(),
+    });
+  }
+
+  function finish(result, moveUci, verdict, label) {
+    // Only a LIVE drill can produce an attempt. Anything that arrives while the
+    // run-in is still playing, while the drill is still gated, after it was
+    // already answered, or from a stale callback belonging to a drill the user
+    // navigated away from, is dropped — it must not reach Progress and must not
+    // move the counters.
+    if (state.phase !== 'active') return;
+    var drillNow = current();
+    if (!drillNow) return;
+    stopTimer();
+    scoreRep(result, moveUci);
+    conclude(drillNow, result, verdict, label, null, null);
+  }
+
+  /* Show the answer. Only ever reached from a deliberate user action. */
+  function conclude(drill, result, verdict, label, titleOverride, subOverride) {
+    state.phase = 'done';
+    board.setMode('idle');
+    ui.bc.classList.add('hidden');
+    ui.showBtn.classList.add('hidden');
+    ui.prompt.className = 'prompt';
+    // the prompt was still asking a question that had already been answered
+    ui.prompt.textContent = 'answered — n for next';
+    notice('');
+
     var titles = {
       best: 'Best move', good: 'Good move', inaccuracy: 'Inaccuracy',
       mistake: 'Mistake', same_mistake: 'That is the move you played in the game',
       timeout: 'Out of time',
     };
     var kind = result === 'timeout' ? 'timeout' : verdict;
+    // a move played after the clock died still gets its honest verdict, but the
+    // rep was already banked as a miss and the sub-line has to say so
+    var annotate = function (s) {
+      if (!state.timedOut) return s;
+      var note = 'The clock had already expired — this rep was counted as a miss.';
+      return s ? s + ' ' + note : note;
+    };
+
     var sub;
     if (drill.type === 'blunder_check') {
       var truth = drill.blunder_check || {};
@@ -520,8 +700,9 @@
         ? 'Yes — hanging on ' + (truth.squares || []).join(', ')
         : 'No — nothing was hanging.';
       setVerdict(result === 'pass' ? 'pass' : (result === 'timeout' ? 'timeout' : 'fail'),
-                 result === 'pass' ? 'Correct' : (result === 'timeout' ? 'Out of time' : 'Wrong'),
-                 sub);
+                 titleOverride ||
+                   (result === 'pass' ? 'Correct' : (result === 'timeout' ? 'Out of time' : 'Wrong')),
+                 annotate(subOverride || sub));
       board.mark((truth.squares || []).map(function (sq) {
         return { square: sq, kind: 'danger' };
       }));
@@ -532,7 +713,7 @@
         ? (result === 'pass' ? 'Quiet position, quiet move. Correct.'
                              : 'This was a negative control: a normal developing move was enough.')
         : null;
-      setVerdict(kind || 'unknown', title, sub);
+      setVerdict(kind || 'unknown', titleOverride || title, annotate(subOverride || sub));
       var best = (drill.multipv || [])[0];
       if (best) {
         board.mark([
@@ -543,14 +724,6 @@
     }
     ui.verdict.classList.remove('hidden');
     showReveal(drill);
-
-    Progress.record({
-      drill_id: drill.id,
-      ts: new Date().toISOString(),
-      result: result,
-      move_uci: moveUci || null,
-      ms: elapsedMs(),
-    });
   }
 
   // ------------------------------------------------------------ navigation
@@ -599,6 +772,26 @@
     Array.prototype.forEach.call(ui.bc.querySelectorAll('.bc'), function (btn) {
       btn.addEventListener('click', function () { onBlunderAnswer(btn.dataset.answer); });
     });
+    if (ui.bullet) {
+      loadBulletPref();
+      ui.bullet.addEventListener('change', function () {
+        saveBulletPref();
+        // switching modes mid-drill would be a surprise; re-gate instead
+        if (state.phase !== 'done') retry(); else resetTimerBar(!bulletMode());
+      });
+    }
+    // The gate overlay swallows board clicks while it is up, so this starts the
+    // drill rather than leaking a click through to the pieces.
+    ui.gate.addEventListener('click', function () { startGated(); });
+    ui.startBtn.addEventListener('click', function (ev) {
+      if (ev && ev.stopPropagation) ev.stopPropagation();
+      startGated();
+    });
+    ui.showBtn.addEventListener('click', function () { revealAnswer(); });
+    ui.prompt.addEventListener('click', function () {
+      if (skipRunIn()) return;
+      if (state.phase === 'gated') { if (!replayRunIn()) startGated(); }
+    });
     // a click anywhere on the board area skips the run-in
     $('board').addEventListener('mousedown', function () { skipRunIn(); }, true);
 
@@ -610,7 +803,9 @@
 
       // ordering matters: during a LIVE blunder_check, `n` is the answer "no",
       // not "next drill". Once the drill is answered (or it is any other type)
-      // `n` goes back to meaning next, which is what the footer says.
+      // `n` goes back to meaning next, which is what the footer says. Note the
+      // `active` guard — while a blunder check is still GATED, y/n cannot
+      // answer it, because it has not been asked yet.
       var drill = current();
       var liveBlunderCheck = state.phase === 'active' && drill &&
                              drill.type === 'blunder_check' && state.bcChoice == null;
@@ -619,6 +814,22 @@
       }
       if (liveBlunderCheck && (key === 'n' || key === 'N')) {
         ev.preventDefault(); onBlunderAnswer('no'); return;
+      }
+
+      // space is the spine of the flow: start a gated drill, then (and only
+      // then) ask for the answer on one that is live.
+      if (key === ' ' || key === 'Spacebar' || key === 'Space') {
+        ev.preventDefault();
+        if (skipRunIn()) return;
+        if (startGated()) return;
+        revealAnswer();
+        return;
+      }
+      if (key === 'p' || key === 'P') {
+        ev.preventDefault();
+        if (skipRunIn()) return;
+        replayRunIn();
+        return;
       }
 
       // any other key during the run-in just skips the animation

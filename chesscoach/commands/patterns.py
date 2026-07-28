@@ -101,6 +101,13 @@ def _suppressed_sections(summary: dict[str, Any]) -> list[str]:
             out.append(f"categories.{color} (all tags below n>={aggregate.MIN_CATEGORY_N})")
         if not summary.get("openings", {}).get(color):
             out.append(f"openings.{color} (no node with >={aggregate.MIN_OPENING_GAMES} games)")
+        lines = summary.get("opening_lines", {}).get(color) or []
+        if not lines:
+            out.append(f"opening_lines.{color} "
+                       f"(no line with >={aggregate.MIN_OPENING_GAMES} games)")
+        elif not any(r.get("trigger") for r in lines):
+            out.append(f"opening_lines.{color}[].trigger "
+                       f"(no opponent move faced >={aggregate.MIN_TRIGGER_N}x with errors after it)")
     if not summary.get("time_usage", {}).get("time_sinks"):
         out.append(f"time_usage.time_sinks (no node with >={aggregate.MIN_SINK_GAMES} games)")
     if not summary.get("recurrence"):
@@ -112,13 +119,40 @@ def _suppressed_sections(summary: dict[str, Any]) -> list[str]:
 
 def _shrink(summary: dict[str, Any]) -> dict[str, Any]:
     """Last-resort trim so summary.json always fits under the cap."""
+    # opening_lines' example_urls go first: they are the bulkiest field in the
+    # newest section and the only one a reader can live without (the counts, the
+    # trigger and the line itself are the finding).
+    for color in ("white", "black"):
+        for row in summary.get("opening_lines", {}).get(color, []):
+            row["example_urls"] = row.get("example_urls", [])[:1]
+            if row.get("trigger"):
+                row["trigger"]["example_urls"] = row["trigger"].get("example_urls", [])[:1]
     summary["recurrence"] = summary.get("recurrence", [])[:5]
     for color in ("white", "black"):
         summary.get("categories", {})[color] = summary.get("categories", {}).get(color, [])[:8]
         summary.get("openings", {})[color] = summary.get("openings", {}).get(color, [])[:4]
+        summary.get("opening_lines", {})[color] = \
+            summary.get("opening_lines", {}).get(color, [])[:3]
     summary["time_usage"]["time_sinks"] = summary["time_usage"].get("time_sinks", [])[:3]
     summary["meta"]["trimmed"] = True
     return summary
+
+
+def _print_panic_point(summary: dict[str, Any], color: str) -> None:
+    """One line naming this color's worst opening panic point, if any."""
+    rows = (summary.get("opening_lines") or {}).get(color) or []
+    if not rows:
+        return
+    row = rows[0]
+    label = row.get("name") or row.get("eco") or row.get("line_san")
+    trig = row.get("trigger")
+    if trig:
+        print(f"    opening: {label} ({row['n_games']} games) — "
+              f"you go wrong after {trig['san']} "
+              f"{trig['n_errors']}/{trig['n_after']} times")
+    else:
+        print(f"    opening: {label} ({row['n_games']} games) — no opponent move "
+              f"faced >={aggregate.MIN_TRIGGER_N}x stands out; no panic point named")
 
 
 def _print_report(summary, out_path, size, snap_path, *, verbose: bool) -> None:
@@ -138,6 +172,7 @@ def _print_report(summary, out_path, size, snap_path, *, verbose: bool) -> None:
                   f"{abandoned / n:.0%} abandoned")
         for leak in summary["top_leaks"][color]:
             print(f"    leak: {leak['title']} (n={leak['n']})")
+        _print_panic_point(summary, color)
     for leak in summary["top_leaks"].get("global") or []:
         print(f"  both colors: {leak['title']} (n={leak['n']})")
     if summary.get("trend"):

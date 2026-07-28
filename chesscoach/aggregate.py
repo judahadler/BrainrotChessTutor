@@ -9,7 +9,8 @@ Two populations are used, and every section says which one it drew from via its
 
 * **all indexed games** — ``loss_causes`` (raw buckets), ``sessions``.
 * **analyzed games only** — everything engine- or clock-dependent
-  (``time_usage``, ``premoves``, ``categories``, ``openings``, ``recurrence``,
+  (``time_usage``, ``premoves``, ``categories``, ``openings``, ``opening_lines``,
+  ``recurrence``,
   ``conversion``).
 
 Definitions chosen here (the schema left them open) are documented next to the
@@ -945,6 +946,333 @@ def _opening_nodes(sel: Sequence[Game], depth: int) -> dict[str, dict[str, Any]]
     return nodes
 
 
+# -------------------------------------------------------------- opening lines
+# docs/SCHEMAS.md "Addendum: pacing + opening context (2026-07-28b)".
+#
+# The user's complaint this answers: "drills feel random". A drill is not random
+# when it can say *which of your openings* it came out of and *which opponent
+# move* you keep panicking against. So on top of the plain opening tree we look,
+# per high-traffic node, for the single opponent move after which the user's own
+# error rate over the next few moves is highest — the "panic point".
+#
+# Everything here is a count over the user's own analyzed games. Nothing is
+# inferred from theory, an opening book, or a rating peer group: if a line has
+# fewer than MIN_OPENING_GAMES games, or a candidate trigger move fewer than
+# MIN_TRIGGER_N games, it does not get named. That gate is the whole product
+# promise ("happens N times in that variation") and must never be loosened to
+# manufacture a finding.
+
+
+#: A trigger move must have been faced this many times before we will name it.
+MIN_TRIGGER_N = 5
+#: How far past the node we still look for the opponent's trigger move (plies).
+TRIGGER_SCAN_PLIES = 4
+#: How long after the trigger a user error still counts as "you went wrong
+#: after it" (plies, i.e. 4 of the user's own moves).
+TRIGGER_ERROR_PLIES = 8
+#: Node depths tried, deepest first. A shallower node is only kept when it holds
+#: materially more games than any deeper node inside it (see _line_entries).
+OPENING_LINE_DEPTHS = (8, 6)
+#: How many lines per color the summary carries.
+MAX_OPENING_LINES = 5
+#: Severities that count as "you went wrong here". Deliberately coarser than
+#: CATEGORY_SEVERITIES: the claim is "the wheels come off in this line", which a
+#: tier-1 blunder screen is evidence for even when tier 2 never re-checked it.
+LINE_ERROR_SEVERITIES = ("mistake", "blunder", "blunder_screen")
+
+#: trailing slug tokens that are move text, not part of an opening's name.
+_MOVEISH = ("1", "2", "3", "4", "5", "6", "7", "8", "9", "0")
+#: connector words left dangling once the move text is stripped ("...with-1-d4").
+_SLUG_TAIL_NOISE = {"with", "and", "the", "of", "or", "a"}
+
+
+def opening_name_from_eco_url(url: str | None, eco: str | None = None) -> str | None:
+    """``.../openings/Englund-Gambit-2.dxe5`` -> ``"Englund Gambit"``.
+
+    chess.com slugs are ``Name-Words`` followed by the move sequence that
+    identifies the sub-line (``-2.dxe5``, ``...3.Bf4-d6-4.e3``). We cut at the
+    first ``...`` and then drop everything from the first move-ish token on.
+
+    Known limitation, stated rather than faked: a hyphen inside a real name
+    (``Mieses-Kotroc``) is indistinguishable from the hyphen that joins words,
+    so it comes back as a space (``"Scandinavian Defense Mieses Kotroc
+    Variation"``). Falls back to the ECO code, then to None.
+
+    >>> opening_name_from_eco_url("https://www.chess.com/openings/Englund-Gambit-2.dxe5")
+    'Englund Gambit'
+    >>> opening_name_from_eco_url("https://x/openings/Three-Knights-Opening-3...Bb4")
+    'Three Knights Opening'
+    >>> opening_name_from_eco_url("https://x/openings/Modern-Defense-with-1-d4...3.Bf4-d6")
+    'Modern Defense'
+    >>> opening_name_from_eco_url(None, "B01")
+    'B01'
+    """
+    slug = str(url or "").rstrip("/").rsplit("/", 1)[-1]
+    slug = slug.split("...")[0]
+    words: list[str] = []
+    for token in slug.split("-"):
+        if not token:
+            continue
+        if token[0] in _MOVEISH or "." in token:
+            break
+        words.append(token)
+    while words and words[-1].lower() in _SLUG_TAIL_NOISE:
+        words.pop()
+    name = " ".join(words).strip()
+    return name or (eco or None)
+
+
+def _numbered_line(sans: Sequence[str]) -> str:
+    """``["e4","d5","exd5"]`` -> ``"1. e4 d5 2. exd5"`` (the schema's line_san)."""
+    out: list[str] = []
+    for i, san in enumerate(sans):
+        if i % 2 == 0:
+            out.append(f"{i // 2 + 1}.")
+        out.append(san)
+    return " ".join(out)
+
+
+def _line_error_ply(p: dict[str, Any]) -> bool:
+    return p.get("severity") in LINE_ERROR_SEVERITIES
+
+
+def _ply_no(p: dict[str, Any], fallback: int) -> int:
+    n = p.get("ply")
+    return int(n) if n is not None else fallback
+
+
+def _node_errors(gs: Sequence[Game], depth: int) -> tuple[int, list[str]]:
+    """Games in this node where the user went wrong within 8 plies of leaving it."""
+    n, urls = 0, []
+    for g in gs:
+        hit = any(
+            _line_error_ply(p) and depth < _ply_no(p, i + 1) <= depth + TRIGGER_ERROR_PLIES
+            for i, p in enumerate(g.plies) if p.get("is_user")
+        )
+        if hit:
+            n += 1
+            if g.idx.get("url"):
+                urls.append(str(g.idx["url"]))
+    return n, urls
+
+
+def _find_trigger(gs: Sequence[Game], depth: int) -> dict[str, Any] | None:
+    """The opponent move at/near this node after which the user goes wrong most.
+
+    Candidates are keyed by ``(ply number, SAN)`` — not by SAN alone. "Nc3 on
+    move 3" and "Nc3 on move 7" are different moments to panic at, and merging
+    them would inflate ``n_after`` with games that never saw the position the
+    sentence is about.
+    """
+    faced: Counter = Counter()
+    errs: Counter = Counter()
+    urls: dict[tuple[int, str], list[str]] = defaultdict(list)
+    for g in gs:
+        url = g.idx.get("url")
+        user_plies = [(i, p) for i, p in enumerate(g.plies) if p.get("is_user")]
+        for i, p in enumerate(g.plies):
+            if p.get("is_user"):
+                continue
+            ply_no = _ply_no(p, i + 1)
+            if ply_no > depth + TRIGGER_SCAN_PLIES:
+                break
+            san = p.get("san")
+            if not san:
+                continue
+            key = (ply_no, str(san))
+            faced[key] += 1
+            went_wrong = any(
+                _line_error_ply(up)
+                and ply_no < _ply_no(up, j + 1) <= ply_no + TRIGGER_ERROR_PLIES
+                for j, up in user_plies
+            )
+            if went_wrong:
+                errs[key] += 1
+                if url and url not in urls[key]:
+                    urls[key].append(str(url))
+    best = None
+    for key, n_after in faced.items():
+        if n_after < MIN_TRIGGER_N or not errs[key]:
+            continue
+        # ties go to the LATER move: an earlier move in the same line is always
+        # at least as "guilty" by construction (every game that saw the later
+        # move saw the earlier one), so on an equal rate the proximate move is
+        # the more specific — and more coachable — claim.
+        n_err = errs[key]
+        rank = (n_err / n_after, n_err, key[0])
+        if best is None or rank > best[0]:
+            best = (rank, key, n_after, n_err)
+    if best is None:
+        return None
+    _rank, key, n_after, n_err = best
+    return {
+        "san": key[1],
+        "ply": key[0],
+        "n_after": n_after,
+        "n_errors": n_err,
+        "error_rate": round(n_err / n_after, 3),
+        "example_urls": urls[key][:3],
+    }
+
+
+def _line_entries(games: Sequence[Game], color: str) -> list[dict[str, Any]]:
+    """Every qualifying opening-line node for *color*, worst first.
+
+    Internal shape: carries ``uuids``/``depth`` that the summary strips but
+    :func:`opening_context_by_game` needs. Callers that want the schema shape
+    should use :func:`build_opening_lines`.
+    """
+    sel = [g for g in games if g.analyzed and g.color == color]
+    kept: list[dict[str, Any]] = []
+    kept_lines: list[tuple[str, int]] = []
+    for depth in OPENING_LINE_DEPTHS:
+        groups: dict[str, list[Game]] = defaultdict(list)
+        for g in sel:
+            if len(g.plies) < depth:
+                continue
+            groups[" ".join((p.get("san") or "?") for p in g.plies[:depth])].append(g)
+        for line, gs in sorted(groups.items()):
+            if len(gs) < MIN_OPENING_GAMES:
+                continue
+            # A shallower node that is already reported at a deeper ply is the
+            # same finding said twice; keep it only when it holds
+            # MIN_OPENING_GAMES more games than the deeper node inside it (i.e.
+            # it is a real fork, not a rename). Only *kept* deeper nodes count —
+            # a 1-game continuation is not a report of anything.
+            covered = max((n for cl, n in kept_lines if cl.startswith(line + " ")),
+                          default=0)
+            if covered and len(gs) - covered < MIN_OPENING_GAMES:
+                continue
+            entry = _line_entry(line, gs, depth)
+            entry["_line"] = line
+            kept.append(entry)
+            kept_lines.append((line, len(gs)))
+    kept = _dedupe_same_panic_point(kept)
+    kept.sort(key=lambda e: (-e["_rank"], -e["n_games"], e["line_san"]))
+    return kept
+
+
+def _dedupe_same_panic_point(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Drop a node whose panic point is literally its parent's panic point.
+
+    A 6-ply node and the 8-ply node inside it can both clear the gate and then
+    name the **same opponent move at the same ply** — one finding printed twice,
+    which is exactly the "the report repeats itself" problem the top-5 list
+    exists to avoid. The survivor is the one with more games behind the trigger,
+    because the claim is a frequency claim. Nodes that name *different* triggers
+    (or none) are genuinely different findings and both stay.
+    """
+    drop: set[int] = set()
+    for i, a in enumerate(entries):
+        for j, b in enumerate(entries):
+            if i >= j or i in drop or j in drop:
+                continue
+            if not (a["_line"].startswith(b["_line"] + " ")
+                    or b["_line"].startswith(a["_line"] + " ")):
+                continue
+            ta, tb = a.get("trigger"), b.get("trigger")
+            if not (ta and tb):
+                continue
+            if (ta["san"], a["_trigger_ply"]) != (tb["san"], b["_trigger_ply"]):
+                continue
+            weaker = i if (ta["n_after"], a["n_games"]) < (tb["n_after"], b["n_games"]) else j
+            drop.add(weaker)
+    return [e for k, e in enumerate(entries) if k not in drop]
+
+
+def _line_entry(line: str, gs: Sequence[Game], depth: int) -> dict[str, Any]:
+    sans = line.split(" ")
+    sc, _n = _score(gs)
+    clocks = [
+        c for c in (
+            next((p.get("clk_after") for p in reversed(gs_g.plies[:depth])
+                  if p.get("is_user") and p.get("clk_after") is not None), None)
+            for gs_g in gs
+        ) if c is not None
+    ]
+    ecos = Counter(g.idx.get("eco") for g in gs if g.idx.get("eco"))
+    eco_urls = Counter(g.idx.get("eco_url") for g in gs if g.idx.get("eco_url"))
+    eco = ecos.most_common(1)[0][0] if ecos else None
+    eco_url = eco_urls.most_common(1)[0][0] if eco_urls else None
+    trigger = _find_trigger(gs, depth)
+    node_err_n, node_err_urls = _node_errors(gs, depth)
+    if trigger:
+        rank = trigger["n_errors"] * trigger["error_rate"]
+    else:
+        rank = node_err_n * (node_err_n / len(gs))
+    return {
+        "line_san": _numbered_line(sans),
+        "eco": eco,
+        "name": opening_name_from_eco_url(eco_url, eco),
+        "n_games": len(gs),
+        "score": sc,
+        "avg_clock_after": _mean([float(c) for c in clocks]),
+        "n_errors": node_err_n,
+        "error_rate": round(node_err_n / len(gs), 3),
+        "example_urls": node_err_urls[:3],
+        "trigger": ({k: v for k, v in trigger.items() if k != "ply"} if trigger else None),
+        # internal (stripped by build_opening_lines)
+        "_rank": round(rank, 4),
+        "_depth": depth,
+        "_trigger_ply": (trigger or {}).get("ply"),
+        "_uuids": [str(g.uuid) for g in gs],
+    }
+
+
+def build_opening_lines(games: Sequence[Game]) -> dict[str, Any]:
+    """``summary["opening_lines"]`` — top lines per color, worst first."""
+    out: dict[str, Any] = {
+        "population": "analyzed games only",
+        "min_games": MIN_OPENING_GAMES,
+        "min_trigger_n": MIN_TRIGGER_N,
+        "error_window_plies": TRIGGER_ERROR_PLIES,
+    }
+    for color in COLORS:
+        rows = _line_entries(games, color)[:MAX_OPENING_LINES]
+        out[color] = [
+            {k: v for k, v in r.items() if not k.startswith("_")} for r in rows
+        ]
+    return out
+
+
+def opening_context_by_game(games: Sequence[Game]) -> dict[str, dict[str, Any]]:
+    """``{game uuid: opening context}`` for drills (docs/SCHEMAS.md addendum).
+
+    This is the *one* place the drill deck and the report agree on what a line
+    is: `drills` must not recompute "the user's Scandinavian" with different
+    thresholds than the report narrates it with, or the drill's context line and
+    the report's sentence stop being about the same thing.
+
+    Each value carries the schema's ``opening_context`` fields plus two keys the
+    drill builder needs and does not ship: ``max_ply`` (the last ply still
+    "inside or within 8 plies after" the node) and ``trigger_ply``.
+    """
+    out: dict[str, dict[str, Any]] = {}
+    for color in COLORS:
+        for entry in _line_entries(games, color)[:MAX_OPENING_LINES]:
+            trig = entry.get("trigger") or {}
+            ctx = {
+                "eco": entry["eco"],
+                "name": entry["name"],
+                "line_san": entry["line_san"],
+                "trigger_san": trig.get("san"),
+                "n_reached": entry["n_games"],
+                "n_errors": trig.get("n_errors", entry["n_errors"]),
+                "your_score": entry["score"],
+            }
+            meta = {
+                "context": ctx,
+                "node_key": f"{color}:{entry['line_san']}",
+                "max_ply": entry["_depth"] + TRIGGER_ERROR_PLIES,
+                "trigger_ply": entry["_trigger_ply"],
+            }
+            for uuid in entry["_uuids"]:
+                # deepest/worst line wins: entries are already worst-first, and a
+                # game can only sit in one line per color
+                out.setdefault(uuid, meta)
+    return out
+
+
 # ----------------------------------------------------------------- recurrence
 
 
@@ -1317,6 +1645,7 @@ def build_summary(games: Sequence[Game], cfg: dict[str, Any], *, generated_at: s
     premoves = build_premoves(games)
     categories = build_categories(games)
     openings = build_openings(games)
+    opening_lines = build_opening_lines(games)
     recurrence = build_recurrence(games)
     conversion = build_conversion(games)
     candidates = build_leak_candidates(
@@ -1337,6 +1666,7 @@ def build_summary(games: Sequence[Game], cfg: dict[str, Any], *, generated_at: s
         "premoves": premoves,
         "categories": categories,
         "openings": openings,
+        "opening_lines": opening_lines,
         "recurrence": recurrence,
         "conversion": conversion,
         "top_leaks": top_leaks,

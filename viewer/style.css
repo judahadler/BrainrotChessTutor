@@ -73,13 +73,44 @@ button.ghost { background: transparent; color: var(--muted); }
 .chip.subtle { color: var(--muted); background: transparent; }
 .turn { margin-left: auto; color: var(--muted); font-size: 13px; }
 
+/* opening_context line — the "why am I seeing this position" sentence */
+.opening {
+  margin: -4px 0 10px; color: var(--muted); font-size: 13px; line-height: 1.45;
+  border-left: 2px solid var(--accent-dim); padding-left: 9px;
+}
+.opening b { color: var(--text); font-weight: 600; }
+
 .timer { height: 5px; background: var(--panel-2); border-radius: 3px; overflow: hidden; margin-bottom: 10px; }
 .timerbar { height: 100%; width: 100%; background: var(--accent); transition: width .1s linear; }
 .timerbar.low { background: var(--meh); }
 .timerbar.out { background: var(--bad); }
+/* untimed practice: the bar is inert scenery, not a countdown */
+.timerbar.idle { background: var(--line); }
 
 .prompt { margin-top: 12px; color: var(--muted); min-height: 22px; }
 .prompt.alive { color: var(--text); }
+.prompt.gate { color: var(--accent); cursor: pointer; }
+.prompt.expired { color: var(--meh); }
+.promptrow { margin-top: 8px; min-height: 30px; }
+#btn-show { font-size: 12px; }
+#btn-show kbd { margin-left: 6px; }
+
+/* ------------------------------------------------------------- ready gate */
+
+.boardstack { position: relative; width: 100%; max-width: var(--board-size); }
+.gate {
+  position: absolute; inset: 0; z-index: 5;
+  display: flex; flex-direction: column; gap: 10px;
+  align-items: center; justify-content: center;
+  background: rgba(20, 20, 18, .58); border-radius: var(--radius);
+  cursor: pointer; backdrop-filter: blur(1.5px);
+}
+.gate-btn {
+  font-size: 16px; font-weight: 700; padding: 12px 22px; letter-spacing: .3px;
+  background: var(--accent-dim); border-color: var(--accent-dim); color: #fff;
+}
+.gate-btn kbd { color: var(--text); }
+.gate-sub { color: var(--sq-light); font-size: 12px; opacity: .85; }
 
 /* sits between the timer and the board so it is never below the fold */
 .bc-buttons { display: flex; gap: 10px; margin-bottom: 10px; }

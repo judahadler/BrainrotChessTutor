@@ -33,6 +33,7 @@ from typing import Any, Iterable, Iterator, Sequence
 
 import chess
 
+from .. import aggregate
 from .. import config as config_mod
 from .. import paths
 from ..drillengine import DrillEngine, DrillEngineError
@@ -62,6 +63,26 @@ PASS_VERDICTS = frozenset({"best", "good"})
 SEVERITY_WEIGHT = {"blunder": 1.0, "mistake": 0.6}
 #: Multiplier for drills whose category the patterns run named as a top leak.
 TOP_LEAK_BOOST = 1.6
+#: Theme boosts (docs/SCHEMAS.md addendum). The complaint they answer is "drills
+#: feel random": a deck of 20 unrelated one-off blunders teaches nothing you can
+#: name. These make positions that belong to a *story* — the same opening line,
+#: or the same position you keep reaching — outrank isolated accidents of equal
+#: severity. They are multipliers on the existing score, never a bypass: a
+#: one-off blunder in a themed line still has to beat a fresher one on merit.
+#:
+#: the position sits in one of `patterns`' opening_lines nodes at all
+OPENING_CONTEXT_BOOST = 1.25
+#: ≥ 2 candidates share that opening node (a genuine cluster, not a single game)
+OPENING_CLUSTER_BOOST = 1.5
+#: ≥ 2 candidates share a recurrence fen_class (FEN fields 1-4)
+RECURRENCE_CLUSTER_BOOST = 1.4
+#: the mistake is the *immediate reply* to the line's trigger move, so the run-in
+#: can end on the panic move and the user answers it live
+TRIGGER_ADJACENT_BOOST = 1.6
+#: how many candidates must share a theme key before it counts as a cluster
+MIN_CLUSTER_SIZE = 2
+#: hard ceiling on run-in length when it is stretched back to include a trigger.
+MAX_RUN_IN_PLIES = 6
 #: Recency half-life in days (a year-old mistake is worth ~1/16 of a fresh one).
 RECENCY_HALF_LIFE_DAYS = 90.0
 RECENCY_FLOOR = 0.15
@@ -252,15 +273,31 @@ def top_leak_categories() -> set[str]:
 # -------------------------------------------------------------- run-in setup
 
 
-def run_in(plies: Sequence[dict[str, Any]], idx: int, *, inclusive: bool) -> tuple[str, list[str]]:
+def run_in(
+    plies: Sequence[dict[str, Any]],
+    idx: int,
+    *,
+    inclusive: bool,
+    from_index: int | None = None,
+) -> tuple[str, list[str]]:
     """``(prev_fen, prev_plies)`` for up to 3 plies of animation.
 
     Invariant relied on by the viewer: playing ``prev_plies`` from ``prev_fen``
     reproduces the drill FEN exactly. ``inclusive`` includes ply *idx* itself
     (used by ``blunder_check``, whose position is *after* the user's move).
+
+    ``from_index`` (used for opening triggers) stretches the window back so that
+    ply *from_index* is inside it, up to ``MAX_RUN_IN_PLIES``. The pedagogy the
+    addendum asks for is "watch the panic move land, then respond", so when the
+    error is the immediate reply to the trigger the default 3-ply window already
+    ends on it; when it is further away the trigger can only be *included*, not
+    last — the drill FEN is fixed by where the user actually went wrong, and we
+    do not fabricate a position the user never sat in.
     """
     last = idx + 1 if inclusive else idx
     first = max(0, last - 3)
+    if from_index is not None and 0 <= from_index < first:
+        first = max(0, from_index, last - MAX_RUN_IN_PLIES)
     window = plies[first:last]
     if not window:
         return "", []
@@ -397,6 +434,8 @@ class Candidate:
     __slots__ = (
         "id", "fen", "side", "prev_fen", "prev_plies", "played_uci", "played_san",
         "category", "severity", "wp_loss", "count", "source_urls", "end_time",
+        # opening-narrative fields (docs/SCHEMAS.md addendum)
+        "opening_context", "opening_key", "trigger_adjacent", "fen_class",
     )
 
     def __init__(self, **kw: Any) -> None:
@@ -414,10 +453,30 @@ def _category(ply: dict[str, Any]) -> str:
     return str(ply.get("severity") or "mistake")
 
 
+def opening_context_for(
+    line_ctx: dict[str, dict[str, Any]], uuid: str, ply_no: int
+) -> tuple[dict[str, Any] | None, str | None, int | None]:
+    """``(opening_context, node_key, trigger_ply)`` for a ply of a game.
+
+    A position qualifies when its game passed through one of `patterns`'
+    ``opening_lines`` nodes **and** the ply is still inside the node or within
+    ``TRIGGER_ERROR_PLIES`` of leaving it — the same window the aggregate used to
+    count the errors, so a drill's "you've gone wrong 5×" is literally one of
+    those 5 and not a different measurement wearing the same label.
+    """
+    meta = line_ctx.get(str(uuid))
+    if not meta or ply_no > int(meta["max_ply"]):
+        return None, None, None
+    return dict(meta["context"]), meta["node_key"], meta.get("trigger_ply")
+
+
 def collect_mistakes(
-    analyses: Iterable[dict[str, Any]], index: dict[str, dict[str, Any]]
+    analyses: Iterable[dict[str, Any]],
+    index: dict[str, dict[str, Any]],
+    line_ctx: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Candidate]:
     """Tier-2 user mistakes/blunders, deduped by drill id, counted, dated."""
+    line_ctx = line_ctx or {}
     out: dict[str, Candidate] = {}
     for game in analyses:
         uuid = str(game.get("uuid") or "")
@@ -439,7 +498,17 @@ def collect_mistakes(
             did = drill_id(fen, uci)
             cand = out.get(did)
             if cand is None:
-                prev_fen, prev_plies = run_in(plies, i, inclusive=False)
+                ply_no = int(ply.get("ply") or (i + 1))
+                ctx, node_key, trigger_ply = opening_context_for(line_ctx, uuid, ply_no)
+                # anchor the animation on the panic move when there is one
+                from_index = None
+                trigger_adjacent = False
+                if trigger_ply is not None and trigger_ply < ply_no:
+                    from_index = i - (ply_no - trigger_ply)
+                    trigger_adjacent = (ply_no - trigger_ply) == 1
+                prev_fen, prev_plies = run_in(
+                    plies, i, inclusive=False, from_index=from_index
+                )
                 cand = Candidate(
                     id=did,
                     fen=str(fen),
@@ -452,9 +521,23 @@ def collect_mistakes(
                     severity=str(ply.get("severity")),
                     wp_loss=round(float(ply.get("wp_drop") or 0.0), 4),
                     end_time=end_time,
+                    opening_context=ctx,
+                    opening_key=node_key,
+                    trigger_adjacent=trigger_adjacent,
+                    fen_class=" ".join(str(fen).split()[:4]),
                 )
                 out[did] = cand
             else:
+                if cand.opening_context is None:
+                    ply_no = int(ply.get("ply") or (i + 1))
+                    ctx, node_key, trigger_ply = opening_context_for(
+                        line_ctx, uuid, ply_no
+                    )
+                    if ctx:
+                        cand.opening_context, cand.opening_key = ctx, node_key
+                        cand.trigger_adjacent = (
+                            trigger_ply is not None and ply_no - trigger_ply == 1
+                        )
                 cand.count += 1
                 cand.end_time = max(cand.end_time, end_time)
                 cand.wp_loss = max(cand.wp_loss, round(float(ply.get("wp_drop") or 0.0), 4))
@@ -525,7 +608,9 @@ def collect_quiet(
 
 
 def collect_blunder_check(
-    analyses: Iterable[dict[str, Any]], index: dict[str, dict[str, Any]]
+    analyses: Iterable[dict[str, Any]],
+    index: dict[str, dict[str, Any]],
+    line_ctx: dict[str, dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Positions right after a user move that left a piece en prise (answer=yes).
 
@@ -533,6 +618,7 @@ def collect_blunder_check(
     any other piece the static scan finds hanging — so the "correct answer" is
     tier-2 ground truth, not a heuristic guess.
     """
+    line_ctx = line_ctx or {}
     out: list[dict[str, Any]] = []
     seen: set[str] = set()
     for game in analyses:
@@ -567,9 +653,15 @@ def collect_blunder_check(
                 {chess.square_name(captured_square(board, refut_move))}
                 | set(hanging_squares(board, user_color))
             )
-            prev_fen, prev_plies = run_in(plies, i, inclusive=True)
+            ply_no = int(ply.get("ply") or (i + 1))
+            ctx, _key, trigger_ply = opening_context_for(line_ctx, uuid, ply_no)
+            from_index = (i - (ply_no - trigger_ply)
+                          if trigger_ply is not None and trigger_ply < ply_no else None)
+            prev_fen, prev_plies = run_in(
+                plies, i, inclusive=True, from_index=from_index
+            )
             out.append({
-                "id": did, "fen": after_fen, "uuid": uuid,
+                "id": did, "fen": after_fen, "uuid": uuid, "opening_context": ctx,
                 "prev_fen": prev_fen or after_fen, "prev_plies": prev_plies,
                 "answer": True, "squares": squares, "category": _category(ply),
                 "severity": str(ply.get("severity")),
@@ -613,10 +705,48 @@ def recency_weight(end_time: float, newest: float) -> float:
     return max(RECENCY_FLOOR, 0.5 ** (age_days / RECENCY_HALF_LIFE_DAYS))
 
 
-def score_candidate(cand: Candidate, newest: float, boosted: set[str]) -> float:
+def theme_counts(cands: Iterable[Candidate]) -> tuple[dict[str, int], dict[str, int]]:
+    """``(candidates per opening node, candidates per fen_class)``."""
+    nodes: dict[str, int] = {}
+    fens: dict[str, int] = {}
+    for c in cands:
+        if c.opening_key:
+            nodes[c.opening_key] = nodes.get(c.opening_key, 0) + 1
+        if c.fen_class:
+            fens[c.fen_class] = fens.get(c.fen_class, 0) + 1
+    return nodes, fens
+
+
+def theme_boost(
+    cand: Candidate,
+    nodes: dict[str, int] | None = None,
+    fens: dict[str, int] | None = None,
+) -> float:
+    """Multiplier that makes the deck cluster into namable themes."""
+    nodes, fens = nodes or {}, fens or {}
+    boost = 1.0
+    if cand.opening_context:
+        boost *= OPENING_CONTEXT_BOOST
+    if cand.opening_key and nodes.get(cand.opening_key, 0) >= MIN_CLUSTER_SIZE:
+        boost *= OPENING_CLUSTER_BOOST
+    if cand.fen_class and fens.get(cand.fen_class, 0) >= MIN_CLUSTER_SIZE:
+        boost *= RECURRENCE_CLUSTER_BOOST
+    if cand.trigger_adjacent:
+        boost *= TRIGGER_ADJACENT_BOOST
+    return boost
+
+
+def score_candidate(
+    cand: Candidate,
+    newest: float,
+    boosted: set[str],
+    nodes: dict[str, int] | None = None,
+    fens: dict[str, int] | None = None,
+) -> float:
     weight = SEVERITY_WEIGHT.get(cand.severity, 0.5)
     boost = TOP_LEAK_BOOST if cand.category in boosted else 1.0
-    return weight * cand.count * recency_weight(cand.end_time, newest) * boost
+    return (weight * cand.count * recency_weight(cand.end_time, newest) * boost
+            * theme_boost(cand, nodes, fens))
 
 
 def spread(items: Sequence[dict[str, Any]], limit: int, key: str = "uuid") -> list[dict[str, Any]]:
@@ -748,6 +878,9 @@ def _record(**kw: Any) -> dict[str, Any]:
         "multipv": kw.get("multipv") or [],
         "graded_moves": kw.get("graded_moves") or {},
         "blunder_check": kw.get("blunder_check"),
+        # additive (docs/SCHEMAS.md addendum): which of the user's own opening
+        # lines this position came out of, or null.
+        "opening_context": kw.get("opening_context"),
         "explanation": kw.get("explanation", ""),
         # additive: "coach" = merged from explanations.json, "generated" = the
         # deterministic template above. The viewer tags the latter "(auto)".
@@ -779,16 +912,21 @@ def main(args: argparse.Namespace) -> int:
         return 2
     index = load_index()
     boosted = top_leak_categories()
+    # The opening tree is computed by aggregate.py, not re-derived here: the
+    # report's sentence and the drill's context line have to be the same claim.
+    line_ctx = aggregate.opening_context_by_game(aggregate.load_dataset())
     if verbose:
         print(f"  {len(analyses)} analyzed games, {len(index)} index entries")
         print(f"  top-leak drill categories: {sorted(boosted) or '(none)'}")
+        print(f"  {len(line_ctx)} games sit in a named opening line")
 
     # ------------------------------------------------ select find_move drills
-    mistakes = collect_mistakes(analyses, index)
+    mistakes = collect_mistakes(analyses, index, line_ctx)
     newest = max((c.end_time for c in mistakes.values()), default=0.0)
+    nodes_seen, fens_seen = theme_counts(mistakes.values())
     ranked = sorted(
         mistakes.values(),
-        key=lambda c: (-score_candidate(c, newest, boosted), c.id),
+        key=lambda c: (-score_candidate(c, newest, boosted, nodes_seen, fens_seen), c.id),
     )
     chosen_mistakes = ranked[:count]
 
@@ -817,7 +955,7 @@ def main(args: argparse.Namespace) -> int:
     n_bcheck = min(want_bcheck, n_find // 2 + BCHECK_MAX_OVER_FIND)
     n_true = n_bcheck // 2
     n_false = n_bcheck - n_true
-    bc_true = spread(collect_blunder_check(analyses, index), n_true)
+    bc_true = spread(collect_blunder_check(analyses, index, line_ctx), n_true)
 
     target = n_find + n_quiet + n_bcheck
     if not target:
@@ -862,6 +1000,7 @@ def main(args: argparse.Namespace) -> int:
                     category=cand.category, severity=cand.severity, wp_loss=cand.wp_loss,
                     count=cand.count, source_urls=cand.source_urls, timer_seconds=timer,
                     multipv=lines, graded_moves=graded,
+                    opening_context=cand.opening_context,
                 ))
                 done += 1
                 _tick(done, total, verbose)
@@ -924,6 +1063,7 @@ def main(args: argparse.Namespace) -> int:
                     source_urls=[bc["url"]] if bc.get("url") else [],
                     timer_seconds=BLUNDER_CHECK_TIMER, multipv=lines, graded_moves={},
                     blunder_check={"answer": bool(bc["answer"]), "squares": bc["squares"]},
+                    opening_context=bc.get("opening_context"),
                 ))
                 done += 1
                 _tick(done, total, verbose)
@@ -974,6 +1114,20 @@ def main(args: argparse.Namespace) -> int:
                              ("blunder_check", len(bc_records)))
         )
     )
+    with_ctx = [d for d in drills if d.get("opening_context")]
+    if with_ctx:
+        named = sorted({
+            (d["opening_context"].get("name") or d["opening_context"].get("eco") or "?")
+            for d in with_ctx
+        })
+        print(f"opening context: {len(with_ctx)}/{n} drills carry one "
+              f"({', '.join(named)})")
+        triggered = [d for d in with_ctx if d["opening_context"].get("trigger_san")]
+        if triggered:
+            print(f"  {len(triggered)} of them sit after a named panic point")
+    else:
+        print("opening context: 0 drills — no drill position fell inside a "
+              "named opening line (run `patterns` first, or the lines are too thin)")
     if quiet_rejected:
         print(f"  {quiet_rejected} quiet candidate(s) rejected after tier-3 "
               "(decided or tactically loaded); replaced from the pool")

@@ -53,6 +53,32 @@ Follow all rules in `CLAUDE.md`: never invent a number, respect `n`, hedge
 `back_rank`, lead with time/tilt coaching if that's the #1 loss cause per
 `loss_causes` in `summary.json`.
 
+## 3b. Narrate the openings — where the panic actually happens
+
+Read `summary.json`'s `opening_lines` (`{white: [...], black: [...]}`, see
+`docs/SCHEMAS.md`) and, for **each color**, say in plain sentences which
+line the user actually plays and where it goes wrong: the line's `name`
+(or `eco`), its `n_games` and `score`, and — when `trigger` is non-null —
+the exact opponent move (`trigger.san`) after which they go wrong, with
+`trigger.n_errors` of `trigger.n_after` and the `error_rate`. Lead each
+color with its **top panic point** (the first entry that has a trigger);
+that sentence is the thing the user asked for, so it goes before the
+generic leak talk for that color, not after it.
+
+`trigger.n_after` is the number of games in which the opponent actually
+played that move, and it is usually smaller than `n_games` — quote it as
+the denominator and never say "N of your <n_games> games". When `trigger`
+is null, say so honestly ("no single opponent move you faced 5+ times
+explains it"); do **not** promote a move you did not see in the data, and
+never lower the threshold in your head to produce a more satisfying story.
+
+Then tie it to practice: scan `drills.json` for drills whose
+`opening_context` is non-null and matches that line (`opening_context.name`
+/ `line_san`, and `opening_context.trigger_san`), and name those specific
+drills by their `id` and `played_san` — "drills `a1b2…` and `c3d4…` are
+that exact moment". If no drill carries a matching `opening_context`, say
+that plainly rather than implying the deck covers the line.
+
 ## 4. Write drill explanations
 
 For each drill in `data/drills/drills.json`, write a concise **2-4
@@ -65,6 +91,11 @@ blowing away entries for drills not currently in `drills.json`.
 Each explanation should cover:
 - **Why the mistake is tempting** — what makes the played move look
   reasonable at a glance, especially under bullet time pressure.
+- **The opening it came from**, when the drill's `opening_context` is
+  non-null: name the line and, if `trigger_san` is set, say that this is
+  the position right after that move ("this is the Italian after they play
+  d3 — you've been here 30 times"). Use only the record's own
+  `n_reached` / `n_errors`.
 - **The recognition cue** for the right move — the concrete thing to
   notice next time (a hanging piece, a back-rank weakness, a check that
   refutes the plan) that would trigger playing correctly.
