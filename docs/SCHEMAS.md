@@ -252,3 +252,35 @@ otherwise) and, when an `Origin` header is present at all, a loopback origin
 ## CLI registry
 `python -m chesscoach {init,doctor,download,analyze,retag,patterns,drills,report,verify,serve,run}`.
 `__main__.py` registers ALL subcommands with lazy imports — later modules never edit it.
+
+## Addendum: pacing + opening context (2026-07-28b)
+
+### drills.json — additive fields per drill
+`opening_context`: null, or:
+```json
+{"eco": "B01", "name": "Scandinavian Defense",
+ "line_san": "1. e4 d5 2. exd5 Qxd5 3. Nc3",   // the user's OWN opening-tree node
+ "trigger_san": "Nc3",                          // opponent move after which the user goes wrong (nullable)
+ "n_reached": 14, "n_errors": 5, "your_score": 0.32}
+```
+Populated for find_move/blunder_check drills whose position falls inside (or within
+8 plies after) one of the user's opening-tree nodes with n_reached >= 5. The viewer
+renders it as the drill's context line ("You've reached this 14× and gone wrong 5×
+after Nc3."). Drill selection must prefer clustered/recurring positions over
+isolated one-off blunders so the deck reads as themed, not random.
+
+### summary.json — new section `opening_lines` {white:[...], black:[...]}
+Per entry: {line_san, eco, name, n_games, score, avg_clock_after,
+trigger: null | {san, n_after, n_errors, error_rate, example_urls[<=3]}}.
+"Panic points": the specific opponent move at a high-traffic node after which the
+user's blunder rate within the next 8 plies is highest (min n_after >= 5). Top 5
+per color, worst first. Report renders these as sentences, not tables only.
+
+### Viewer pacing contract (no schema change; behavior)
+- Default is UNTIMED ("practice mode"); "bullet mode" opt-in checkbox replaces the
+  old default-on "timed" box; choice persists (localStorage, best-effort).
+- Every drill starts gated: after the run-in, board shows "ready — click or press
+  space" and nothing counts until the user starts it.
+- Bullet-mode timeout: the rep is scored a miss immediately, but the answer is
+  NEVER auto-revealed — banner offers "keep trying" (default) / space to reveal.
+- Reveal is always an explicit user action (move played, or space).
