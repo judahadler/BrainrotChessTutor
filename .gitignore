@@ -1,0 +1,6 @@
+data/
+viewer/drills.js
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
