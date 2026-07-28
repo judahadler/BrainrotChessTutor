@@ -9,9 +9,13 @@ Tag semantics (this docstring is the contract the patterns/drills builders read)
 
 ``hung_piece``
     The engine's refutation of the played move **captures on the square the
-    played move landed on**. You moved a piece somewhere it could just be taken.
-    Requires ``severity >= mistake``. No SEE: the PV refutation *is* the tag and
-    the lesson.
+    played move landed on** *and wins material on balance*. You moved a piece
+    somewhere it could just be taken. Requires ``severity >= mistake``.
+    No SEE, but two cheap corrections keep even trades out (they were ~46% of
+    the tag before): the refutation's :func:`capture_gain` must be
+    ``>= MIN_MATERIAL_GAIN`` **after** subtracting whatever the played move
+    itself captured on that square — so ``Qxd8+ Kxd8`` (an even queen trade)
+    is not "hanging the queen", while ``Qd5?? exd5`` still is.
 ``left_piece_en_prise``
     The refutation is a capture on some **other** square that wins material —
     you moved something while a different piece was hanging.
@@ -19,7 +23,9 @@ Tag semantics (this docstring is the contract the patterns/drills builders read)
 ``missed_free_material``
     The tier-2 best move is a **capture that wins material** and is worth
     ``>= MISSED_MATERIAL_CP`` (200 cp) more than what you played. "You could
-    have just taken it."
+    have just taken it." Skipped entirely when either side of the comparison is
+    a **mate** score: mate folds to +-100000 cp, so every mate<->cp swing would
+    otherwise clear the gate for free.
 ``missed_mate``
     A mate in ``<= MATE_HORIZON`` (6) was available to the mover before the move
     and is gone after it. Only ever emitted alongside a confirmed severity.
@@ -124,8 +130,11 @@ def capture_gain(board: chess.Board, move: chess.Move) -> int:
     "traded knights":
 
     * not a capture -> 0
-    * capture of an undefended piece -> its full value
-    * capture of a defended piece -> value(captured) - value(capturer)
+    * capture of an undefended piece -> its full value (plus the promotion
+      upgrade, when the capture also promotes)
+    * capture of a defended piece -> value(captured) - value(capturer); a
+      promotion that gets recaptured nets out to exactly the same thing (you
+      traded the pawn, the new piece never survived).
 
     >>> b = chess.Board("4k3/8/8/8/8/8/3r4/3R1K2 w - - 0 1")   # rook hangs
     >>> capture_gain(b, chess.Move.from_uci("d1d2"))
@@ -135,17 +144,26 @@ def capture_gain(board: chess.Board, move: chess.Move) -> int:
     0
     >>> capture_gain(b, chess.Move.from_uci("d1c1"))
     0
+    >>> b = chess.Board("1r5k/P7/8/8/8/8/8/6K1 w - - 0 1")     # axb8=Q, loose
+    >>> capture_gain(b, chess.Move.from_uci("a7b8q"))
+    13
+    >>> b = chess.Board("1r5k/P7/8/8/8/8/8/1r4K1 w - - 0 1")   # ...defended
+    >>> capture_gain(b, chess.Move.from_uci("a7b8q"))
+    4
     """
     if not board.is_capture(move):
         return 0
     victim = _value(captured_piece(board, move))
     attacker = _value(board.piece_at(move.from_square))
+    # a promoting capture also converts the pawn into something better
+    promo = (PIECE_VALUE.get(move.promotion, 0) - PIECE_VALUE[chess.PAWN]
+             if move.promotion else 0)
     after = board.copy(stack=False)
     after.push(move)
     # defenders of the destination square from the side that just lost material
     if after.attackers(after.turn, move.to_square):
         return victim - attacker
-    return victim
+    return victim + promo
 
 
 # --------------------------------------------------------------- mate helpers
@@ -253,9 +271,14 @@ def classify(
     # --- hung_piece / left_piece_en_prise -------------------------------
     if _at_least(severity, "mistake") and refutation is not None:
         if refutation in board_after.legal_moves and board_after.is_capture(refutation):
+            gain = capture_gain(board_after, refutation)
             if refutation.to_square == played.to_square:
-                tags.append("hung_piece")
-            elif capture_gain(board_after, refutation) >= MIN_MATERIAL_GAIN:
+                # net of whatever the played move itself won on that square, so
+                # a recapture (Qxd8+ Kxd8) is a trade, not a hung piece
+                gain -= _value(captured_piece(board_before, played))
+                if gain >= MIN_MATERIAL_GAIN:
+                    tags.append("hung_piece")
+            elif gain >= MIN_MATERIAL_GAIN:
                 tags.append("left_piece_en_prise")
 
     # --- missed_free_material -------------------------------------------
@@ -265,6 +288,11 @@ def classify(
         and best_move != played
         and board_before.is_capture(best_move)
         and capture_gain(board_before, best_move) >= MIN_MATERIAL_GAIN
+        # a mate score folds to +-100000 in cp_scalar, so ANY mate<->cp swing
+        # would clear the 200cp gate. Those plies are missed_mate/allowed_mate
+        # territory; material is not what the lesson is about.
+        and (eval_before or {}).get("mate") is None
+        and (eval_after or {}).get("mate") is None
     ):
         gain_cp = _mover_cp(eval_before, mover) - _mover_cp(eval_after, mover)
         if gain_cp >= MISSED_MATERIAL_CP:
@@ -351,6 +379,33 @@ def _selftest() -> int:  # pragma: no cover - developer entry point
     )
     check("hung_piece/inaccuracy-floor", "hung_piece" in hp_low, False)
 
+    # ...and an EVEN RECAPTURE is a trade, not a hung piece: Qxd8+ Kxd8.
+    trade = chess.Board("3qk3/8/8/8/8/8/8/3QK3 w - - 0 1")
+    tr = classify(
+        board_before=trade,
+        played=M("d1d8"),
+        severity="blunder",
+        eval_before={"cp": 0, "mate": None},
+        eval_after={"cp": -300, "mate": None},
+        best_move=M("e1e2"),
+        refutation_pv=[M("e8d8")],
+    )
+    check("queen-trade/not-hung_piece", "hung_piece" in tr, False)
+    check("queen-trade/not-en-prise", "left_piece_en_prise" in tr, False)
+
+    # ...but a LOSING recapture still tags: Nxd6?? Kxd6 is a knight for a pawn.
+    uneven = chess.Board("8/2k5/3p4/8/4N3/8/8/4K3 w - - 0 1")
+    un = classify(
+        board_before=uneven,
+        played=M("e4d6"),
+        severity="blunder",
+        eval_before={"cp": 0, "mate": None},
+        eval_after={"cp": -300, "mate": None},
+        best_move=M("e1e2"),
+        refutation_pv=[M("c7d6")],
+    )
+    check("knight-for-a-pawn/hung_piece", "hung_piece" in un, True)
+
     # 2. left_piece_en_prise — white shuffles the king, Rxh2 takes the loose knight.
     enp = chess.Board("4k3/8/8/8/8/8/r6N/4K3 w - - 0 1")
     lp = classify(
@@ -398,6 +453,26 @@ def _selftest() -> int:  # pragma: no cover - developer entry point
         best_move=M("e4d5"),
     )
     check("missed_free_material/small-gap", "missed_free_material" in mfm_small, False)
+
+    # a mate<->cp swing folds to +-100000 cp and must NOT buy the 200cp gate.
+    mfm_mate = classify(
+        board_before=free,
+        played=M("e1e2"),
+        severity="blunder",
+        eval_before={"cp": None, "mate": 4},
+        eval_after={"cp": 0, "mate": None},
+        best_move=M("e4d5"),
+    )
+    check("missed_free_material/mate-swing", "missed_free_material" in mfm_mate, False)
+    mfm_mate_after = classify(
+        board_before=free,
+        played=M("e1e2"),
+        severity="blunder",
+        eval_before={"cp": 300, "mate": None},
+        eval_after={"cp": None, "mate": -3},
+        best_move=M("e4d5"),
+    )
+    check("missed_free_material/mate-after", "missed_free_material" in mfm_mate_after, False)
 
     # 4. missed_mate — Ra8# was there; Kh1 threw it away.
     mate_board = chess.Board("6k1/5ppp/8/8/8/8/5PPP/R5K1 w - - 0 1")

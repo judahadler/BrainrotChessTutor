@@ -101,8 +101,9 @@ caught and how it changed the design.
   nonzero.
 - Mistake/blunder thresholds are **rating-band heuristics**, not universal
   truths — a "blunder" at 1200 is calibrated differently than one at 2000.
-- Tags like `back_rank` are explicitly marked low-confidence in the schema
-  and should be read as "plausible pattern," not "certain diagnosis."
+- Tags like `back_rank` are documented low-confidence in `docs/SCHEMAS.md`
+  and `chesscoach/categories.py` (a shape heuristic, not a proof) and should
+  be read as "plausible pattern," not "certain diagnosis."
 - Everything is a heuristic over win-probability deltas from one engine at
   finite depth. It is a practical bullet coach, not a source of objective
   truth about a position.

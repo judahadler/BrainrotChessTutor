@@ -59,11 +59,31 @@ Raw month JSON kept at `data/raw/YYYY-MM.json`; ETags at `data/raw/etags.json`.
     "multipv": [{"uci": "...", "san": "...", "eval": {"cp": 30, "mate": null}, "wp": 0.53}],
     "severity": null,                  // "inaccuracy"|"mistake"|"blunder" — tier2-confirmed; tier1-only plies may carry "blunder_screen"
     "tags": ["hung_piece", "allowed_mate"],     // tier2-confirmed sub-labels only
-    "refutation_uci": "d8h4"           // first move of PV after played move, when severity>=mistake
+    "refutation_uci": "d8h4"           // first move of PV after played move, when severity>=mistake; null otherwise
    }
  ]
 }
 ```
+**`tags` vocabulary** (authoritative definitions + self-tests live in
+`chesscoach/categories.py`): `hung_piece`, `left_piece_en_prise`,
+`missed_free_material`, `missed_mate`, `allowed_mate`, `back_rank`,
+`endgame_technique`.
+* `back_rank` is **low confidence** — a shape heuristic on the mating PV
+  (R/Q mate ≤ 4 on the king's own back rank with ≥ 2 forward escape squares
+  blocked by its own pawns), never a proof, and only ever a sub-label of
+  `missed_mate` / `allowed_mate`. It is listed in
+  `categories.LOW_CONFIDENCE_TAGS`; `CLAUDE.md` requires hedging it in
+  coaching prose. No other tag is low-confidence.
+* `hung_piece` requires the refutation's capture to win material **net of what
+  the played move itself captured on that square**, so an even recapture
+  (`Qxd8+ Kxd8`) is a trade, not a hung piece.
+* `missed_free_material` is skipped when either eval side is a mate score.
+
+`retag` (no engine) recomputes `severity`, `tags` and `refutation_uci`
+consistency for existing files from the fields above. `back_rank` cannot be
+re-derived (only the first PV move is stored) and is carried forward iff its
+parent mate tag survives.
+
 Eval/wp conversion lives ONLY in `chesscoach/evalutil.py`:
 `to_white_cp(povscore) -> {"cp","mate"}`, `winprob(eval_dict, mover_color) -> float`
 (logistic on cp; mate maps to ~0.999/0.001). No raw `.score()` calls elsewhere.
@@ -78,8 +98,89 @@ Top-level keys: `meta` (games, moves, date range, rating band, engine),
 `openings` {white:[{node_san_line, eco, n_games, score, avg_clock_to_reach, post_book_blunder_rate}], black:[...]},
 `recurrence` [{fen_class, n_seen, n_errors, example_game_urls}],
 `conversion` {win_from_plus3, save_from_minus3, avg_clock_at_plus3},
-`top_leaks` {white:[3 items max], black:[3 items max]} — each {leak_id, title, n, rate, punish_rate, peer_multiple, habit, drill_categories[]}.
+`top_leaks` {white:[3 max], black:[3 max], global:[2 max]} — each {leak_id, title, n, rate, punish_rate, peer_multiple, habit, drill_categories[]},
+`trend` (only when a older history snapshot exists).
 Snapshots: same shape at `data/patterns/history/YYYY-MM-DD.json`.
+
+### summary.json keys in detail
+
+`meta.sections_suppressed` — `[str]`, human-readable notes naming every section
+that was dropped for lack of support, e.g.
+`"categories.white (all tags below n>=20)"`, `"sessions.stop_rule (needs >=30 games)"`.
+Empty list when nothing was suppressed. Written by `patterns`, printed by
+`report`'s data-sufficiency banner.
+
+`loss_causes.{white,black}` also carries, beyond `buckets`:
+* `raw_causes` — `{raw chess.com cause: count}` over **all** that color's losses,
+  lowercased and sorted (`{"checkmated": 3, "timeout": 5, ...}`). Needs no
+  engine, so it is the honest denominator when some losses are unanalyzed.
+* `clock_share_raw` — `{n, d, rate}`: losses ending on the clock
+  (`timeout` + `timevsinsufficient` + `abandoned`) over **all** losses. This,
+  not `flag_share`, is what promotes the clock leak above the tactical ones.
+* `abandoned_share` — `{n, d, rate}`: the `abandoned` subset of the same
+  denominator (disconnects/rage-quits, which are not really time management).
+
+`time_usage.clock_diff_curve[]` — `{move, median_diff, n, by_color:{white:{median_diff,n},
+black:{...}}}`. `median_diff` = user's `clk_after` minus the opponent's, taken
+once **both** sides have completed `move` moves (the only like-for-like pairing).
+`by_color` is the one to read: white's opening moves are pre-decided and black's
+are reactions, so the two colors differ structurally by several seconds and the
+pooled median averages them against each other.
+`time_usage.move10_diff_vs_result` — `{clock_ahead, clock_behind,
+by_color:{white:{clock_ahead,clock_behind}, black:{...}}}`, each block
+`{n, score, win_rate}`. Same caveat: being ahead on the clock at move 10 is
+mostly a function of having played white, so the pooled split silently compares
+white games to black games.
+
+`sessions.stop_rule` — `null`, or
+`{game_index, n, score_from_here, baseline_score, baseline_n, drop, min_drop, rule}`.
+Fires only when the tail from `game_index` onward scores at least `min_drop`
+(0.10) **below the same player's own earlier-in-session baseline**, with ≥ 15
+games on each side and ≥ 30 games overall; among qualifying splits the largest
+`drop` wins. It is deliberately relative — an absolute cutoff would tell every
+sub-45% player to stop after game 1, which is a rating, not tilt.
+
+`categories.{color}[].punish_rate` — share of that tag's plies where the
+opponent actually punished, per `aggregate.punished()`: **either** the stored
+`refutation_uci` was played on one of the opponent's next **two** moves, **or**
+the opponent played a capture or a check within those two plies *and* the
+mover's win probability two (or four) plies later was still at or below
+`wp_before - wp_drop/2`. The capture/check requirement is what keeps a
+self-inflicted position the opponent never touched from counting as punishment;
+a game that ends on the blunder can only be punished via the refutation branch.
+
+`categories.{color}[].peer_multiple` — the user's `rate_per_100_moves` divided
+by the same tag's rate among opponents **who were themselves playing that
+color** (i.e. the opponent plies of the user's games with the other color).
+`null` below `min_n` peer observations. `peer_n` carries that support count.
+
+`categories.suppressed_below_min_n` — `{white: [{tag, n}], black: [...]}`: tags
+that were observed but fell below `min_n` (20) and were therefore kept out of
+`categories.{color}`. Present so a reader can tell "not measured" from "zero".
+
+`top_leaks.global` — up to 2 leaks that are computed over the **whole** dataset
+and have no color: `session_tilt` and `premove_discipline`. Same item shape as
+the per-color lists (`leak_id` has no color suffix). They must be reported once,
+in an "across both colors" section — never duplicated under white and black.
+
+`summary.trend` — present only when `patterns` found an older snapshot in
+`data/patterns/history/`. Shape:
+```json
+{"baseline_date": "2024-01-10", "baseline_generated_at": "...",
+ "baseline_games": 420, "games_since_baseline": 63,
+ "leaks": {"white": [ {"leak_id": "cat_hung_piece_white", "title": "...",
+                       "baseline_rate": 1.8, "baseline_n": 34,
+                       "current_rate": 1.2, "current_n": 11,
+                       "delta": -0.6,
+                       "basis": "since_baseline|overall|not_measured"} ],
+           "black": [...], "global": [...]}}
+```
+One row per leak the baseline snapshot named as a top leak. `basis` says what
+`current_rate` was measured on: `since_baseline` (recomputed on games played
+strictly after the baseline's last day — only when ≥ 20 such games exist),
+`overall` (all games, so a real change is diluted), or `not_measured` (the leak
+no longer exists as a candidate). `delta = current_rate - baseline_rate`, null
+when either side is missing.
 
 ## data/drills/drills.json  and  viewer/drills.js (`window.DRILLS = {...}`)
 ```json
@@ -109,7 +210,12 @@ ONLY by Claude (/chess-coach); `drills` merges, never deletes.
 `GET /` → viewer/index.html; static files from viewer/.
 `GET /api/drills` → drills.json. `GET /api/progress` → progress.json.
 `POST /api/progress` → append one attempt record. `GET /api/summary` → summary.json.
+Every request must carry a loopback `Host` (`localhost` / `127.0.0.1` / `[::1]`,
+port ignored) or it gets 403 — binding loopback alone does not stop DNS
+rebinding. `POST` additionally requires `Content-Type: application/json` (415
+otherwise) and, when an `Origin` header is present at all, a loopback origin
+(403 otherwise).
 
 ## CLI registry
-`python -m chesscoach {init,doctor,download,analyze,patterns,drills,report,verify,serve,run}`.
+`python -m chesscoach {init,doctor,download,analyze,retag,patterns,drills,report,verify,serve,run}`.
 `__main__.py` registers ALL subcommands with lazy imports — later modules never edit it.

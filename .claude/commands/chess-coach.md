@@ -44,6 +44,11 @@ each, per the schema), for each color produce:
   specifically (clock pressure, premove risk, recognition speed) — not
   abstract chess theory.
 
+Then cover `top_leaks.global` (max 2 items) in a short **"across both
+colors"** section. These leaks — session tilt, premove discipline — are
+measured over the whole dataset and have no color of their own; they used to
+be printed twice, once per color. Do not attribute them to white or black.
+
 Follow all rules in `CLAUDE.md`: never invent a number, respect `n`, hedge
 `back_rank`, lead with time/tilt coaching if that's the #1 loss cause per
 `loss_causes` in `summary.json`.

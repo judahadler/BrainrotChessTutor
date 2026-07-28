@@ -56,9 +56,11 @@ serve    → localhost viewer, data/drills/progress.json
    node) either hedge heavily ("early signal, only N data points") or
    decline to draw a conclusion at all. Do not present a low-n rate with
    the same confidence as a high-n one.
-3. **Hedge low-confidence tags.** `back_rank` is explicitly marked
-   low-confidence in the schema. When you mention it, say so — "possible
-   back-rank pattern" not "you have a back-rank problem."
+3. **Hedge low-confidence tags.** `back_rank` is a documented
+   low-confidence tag (`docs/SCHEMAS.md` tags, and `LOW_CONFIDENCE_TAGS` in
+   `chesscoach/categories.py`) — a shape heuristic on the mating PV, not a
+   proof. When you mention it, say so — "possible back-rank pattern" not
+   "you have a back-rank problem."
 4. **Coaching register is bullet-practical.** This is about habits and
    recognition cues under time pressure, not deep calculational lines. A
    good explanation is "you didn't scan for the rook check before moving

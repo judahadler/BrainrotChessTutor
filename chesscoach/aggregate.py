@@ -44,8 +44,11 @@ MIN_SINK_GAMES = 5
 SESSION_GAP_SECONDS = 20 * 60
 #: Minimum games before we are willing to emit a stop rule at all.
 MIN_STOP_RULE_GAMES = 30
-#: Expected score below which the stop rule fires.
-STOP_RULE_SCORE = 0.45
+#: How far the late-session tail must fall BELOW the same player's early-session
+#: baseline before we call it tilt (see :func:`_stop_rule`).
+STOP_RULE_MIN_DROP = 0.10
+#: Games required on *each* side of the split (baseline and tail).
+STOP_RULE_MIN_SIDE_N = 15
 #: "resigned in a lost position" / "flagged while losing|winning" thresholds (cp, user POV).
 RESIGN_LOST_CP = -300
 FLAG_LOSING_CP = -100
@@ -79,6 +82,12 @@ SEVERITY_WEIGHT = {"blunder": 1.0, "mistake": 0.55, "inaccuracy": 0.2}
 ANY_BLUNDER = "any_blunder"
 
 COLORS = ("white", "black")
+
+#: ``top_leaks`` key for leaks that are computed over the whole dataset and have
+#: no color of their own (session tilt, premove discipline).
+GLOBAL_LEAKS = "global"
+#: How many colorless leaks the report is allowed to name.
+MAX_GLOBAL_LEAKS = 2
 
 
 # ------------------------------------------------------------------- tiny math
@@ -199,6 +208,22 @@ def is_category_error(p: dict[str, Any]) -> bool:
 
 
 def _clk_at(plies: Sequence[dict[str, Any]], move_number: int, user: bool) -> float | None:
+    """``clk_after`` of the *move_number*-th move by the user / the opponent.
+
+    Pairing discipline (this is the whole point of the helper): ``[%clk]`` is
+    the time remaining **after** the move, so ``_clk_at(.., m, True)`` and
+    ``_clk_at(.., m, False)`` are both "this side's clock once it has completed
+    m moves, increment included". They sit one *ply* apart in game order, but
+    they are like-for-like in the only unit that matters for a clock diff — the
+    number of moves each side has paid for. A game where both players spend the
+    same time per move therefore yields a diff of exactly 0 for either color.
+
+    What this pairing does NOT remove is the structural white/black asymmetry
+    (white's first moves are pre-decided, black's are reactions), which in real
+    bullet is worth several seconds by move 15. That is a property of the color,
+    not of the player, so every consumer below reports it **split by user
+    color**; the pooled median would just average the two halves away.
+    """
     for p in plies:
         if p.get("move_number") == move_number and bool(p.get("is_user")) == user:
             return p.get("clk_after")
@@ -246,27 +271,65 @@ def is_forced(p: dict[str, Any]) -> bool:
     return _only_legal_move(p.get("fen_before"))
 
 
-def punished(plies: Sequence[dict[str, Any]], i: int) -> bool:
-    """Did the error at ``plies[i]`` actually cost the user?
+def _played_capture_or_check(p: dict[str, Any]) -> bool:
+    """Was the move recorded on ply *p* a capture or a checking move?
 
-    True when EITHER the opponent's very next move is the stored
-    ``refutation_uci``, OR two plies later the user's win probability is still
-    at or below ``wp_before - wp_drop/2`` (i.e. less than half the damage was
-    given back). Games that end on the blunder count as punished only via the
-    refutation branch — there is no later position to check.
+    Reconstructed from the stored ``fen_before`` + ``uci`` (no engine). A ply we
+    cannot rebuild (missing FEN, illegal/stale uci, python-chess unavailable)
+    answers False — punishment has to be *shown*, never assumed.
+    """
+    b = _board(p.get("fen_before"))
+    if b is None:
+        return False
+    try:
+        mv = _chess.Move.from_uci(str(p.get("uci") or ""))
+    except Exception:
+        return False
+    if mv not in b.legal_moves:
+        return False
+    return b.is_capture(mv) or b.gives_check(mv)
+
+
+def punished(plies: Sequence[dict[str, Any]], i: int) -> bool:
+    """Did the error at ``plies[i]`` actually cost the mover?
+
+    docs/DESIGN.md metric 6 asks for "how often did opponents actually punish
+    **within 2 moves**", so both branches look two opponent moves ahead — plies
+    ``i+1`` and ``i+3`` — and the damage branch additionally requires the
+    opponent to have *done something*:
+
+    1. **Refutation played.** Either of the opponent's next two moves is the
+       stored ``refutation_uci``. (Checking only the immediate reply missed
+       every punishment that needed an in-between check or recapture.)
+    2. **Punished in effect.** Within those same two opponent plies the opponent
+       played a capture or a check, **and** the mover's win probability at ply
+       ``i+2`` — or ``i+4`` when the game got that far — is still at or below
+       ``wp_before - wp_drop/2``, i.e. less than half the damage was given back.
+       The capture/check requirement is what stops a self-inflicted position the
+       opponent never touched from counting as "the opponent punished me".
+
+    A game that ends on the blunder can only be punished via branch 1: there is
+    no later position to read.
     """
     p = plies[i]
     ref = p.get("refutation_uci")
-    if ref and i + 1 < len(plies) and plies[i + 1].get("uci") == ref:
+    opp_plies = [plies[j] for j in (i + 1, i + 3) if j < len(plies)]
+    if ref and any(q.get("uci") == ref for q in opp_plies):
         return True
+
     wpb, drop = p.get("wp_before"), p.get("wp_drop")
     if wpb is None or not drop:
         return False
-    if i + 2 < len(plies):
-        wp2 = plies[i + 2].get("wp_before")
-        if wp2 is not None:
-            return wp2 <= wpb - 0.5 * drop + 1e-9
-    return False
+    if not any(_played_capture_or_check(q) for q in opp_plies):
+        return False
+    # prefer the later look-ahead when the game reached it
+    later = None
+    for j in (i + 2, i + 4):
+        if j < len(plies) and plies[j].get("wp_before") is not None:
+            later = plies[j].get("wp_before")
+    if later is None:
+        return False
+    return later <= wpb - 0.5 * drop + 1e-9
 
 
 # =========================================================== section builders
@@ -402,15 +465,26 @@ def build_time_usage(games: Sequence[Game]) -> dict[str, Any]:
     ]
 
     # clock differential curve --------------------------------------------
+    # Reported per user color: see _clk_at — pooling the two colors cancels a
+    # structural white/black gap against itself and hides both halves.
     clock_diff_curve = []
     for m in CLOCK_DIFF_MOVES:
-        diffs = []
+        per_color: dict[str, list[float]] = {c: [] for c in COLORS}
         for g in analyzed:
             u, o = _clk_at(g.plies, m, True), _clk_at(g.plies, m, False)
-            if u is not None and o is not None:
-                diffs.append(float(u) - float(o))
+            if u is not None and o is not None and g.color in per_color:
+                per_color[g.color].append(float(u) - float(o))
+        diffs = [d for c in COLORS for d in per_color[c]]
         if diffs:
-            clock_diff_curve.append({"move": m, "median_diff": _median(diffs), "n": len(diffs)})
+            clock_diff_curve.append({
+                "move": m,
+                "median_diff": _median(diffs),
+                "n": len(diffs),
+                "by_color": {
+                    c: {"median_diff": _median(per_color[c]), "n": len(per_color[c])}
+                    for c in COLORS
+                },
+            })
 
     # time sinks -----------------------------------------------------------
     sinks: dict[tuple[int, str], list[float]] = defaultdict(list)
@@ -477,17 +551,35 @@ def build_time_usage(games: Sequence[Game]) -> dict[str, Any]:
     }
 
     # move-10 clock differential vs result ---------------------------------
-    ahead, behind = [], []
+    # Same caveat as clock_diff_curve: "ahead at move 10" correlates hard with
+    # playing white, so the pooled split silently compares white games to black
+    # games. The per-color breakdown is the one that answers the question asked.
+    ahead: list[dict] = []
+    behind: list[dict] = []
+    by_color: dict[str, dict[str, list[dict]]] = {c: {"ahead": [], "behind": []} for c in COLORS}
     for g in analyzed:
         u, o = _clk_at(g.plies, 10, True), _clk_at(g.plies, 10, False)
         if u is None or o is None:
             continue
-        (ahead if float(u) > float(o) else behind).append(g.idx)
+        key = "ahead" if float(u) > float(o) else "behind"
+        (ahead if key == "ahead" else behind).append(g.idx)
+        if g.color in by_color:
+            by_color[g.color][key].append(g.idx)
+
     def _split(entries):
         sc, n = _score(entries)
         wins = sum(1 for e in entries if e.get("result_class") == "win")
         return {"n": n, "score": sc, "win_rate": (round(wins / n, 4) if n else None)}
-    move10 = {"clock_ahead": _split(ahead), "clock_behind": _split(behind)}
+
+    move10 = {
+        "clock_ahead": _split(ahead),
+        "clock_behind": _split(behind),
+        "by_color": {
+            c: {"clock_ahead": _split(by_color[c]["ahead"]),
+                "clock_behind": _split(by_color[c]["behind"])}
+            for c in COLORS
+        },
+    }
 
     return {
         "population": "analyzed games only",
@@ -584,28 +676,58 @@ def build_sessions(games: Sequence[Game]) -> dict[str, Any]:
 
 
 def _stop_rule(games: Sequence[Game], tags: Sequence[tuple[int, int]]) -> dict[str, Any] | None:
-    """Smallest session game-index k>=2 from which expected score < 45%.
+    """Smallest session game-index k>=2 whose tail collapses *against this player*.
 
-    Requires >= MIN_STOP_RULE_GAMES total games and >= 10 games in the tail, so
-    the rule is never derived from a handful of games. Returns null otherwise.
+    The rule is deliberately **relative**, not absolute. An absolute cutoff
+    ("expected score < 45%") fires for every player who is simply losing more
+    than they win — a 20%-scoring beginner would be told to stop after game 1 of
+    every session, which is not tilt, it is their rating. What "stop after game
+    N" is supposed to detect is a *within-session* decline, so we compare:
+
+    * baseline = score over the session games played **before** index k
+    * tail     = score over the session games from index k onward
+
+    and fire only when ``tail <= baseline - STOP_RULE_MIN_DROP`` with at least
+    ``STOP_RULE_MIN_SIDE_N`` games on *both* sides (and >= MIN_STOP_RULE_GAMES
+    overall). Twelve values of k are scanned, so the drop gate doubles as the
+    multiple-comparisons guard: a flat player never clears it at any k. Among
+    the k that do qualify we report the **largest** drop (ties: smallest k) —
+    the first qualifying split is often a marginal one that names the wrong
+    game. Returns null when nothing qualifies.
     """
     if len(games) < MIN_STOP_RULE_GAMES:
         return None
+    best: dict[str, Any] | None = None
     for k in range(2, 13):
         tail = [g for g, (_, i) in zip(games, tags) if i >= k]
+        early = [g for g, (_, i) in zip(games, tags) if i < k]
         sc, n = _score(tail)
-        if n >= 10 and sc is not None and sc < STOP_RULE_SCORE:
-            return {
-                "game_index": k,
-                "n": n,
-                "score_from_here": sc,
-                "threshold": STOP_RULE_SCORE,
-                "rule": (
-                    f"Stop after game {k - 1} of a session: from game {k} onward you "
-                    f"score {round(sc * 100)}% over {n} games."
-                ),
-            }
-    return None
+        base_sc, base_n = _score(early)
+        if n < STOP_RULE_MIN_SIDE_N or base_n < STOP_RULE_MIN_SIDE_N:
+            continue
+        if sc is None or base_sc is None:
+            continue
+        if sc > base_sc - STOP_RULE_MIN_DROP + 1e-9:
+            continue
+        drop = round(base_sc - sc, 4)
+        if best is not None and drop <= best["drop"]:
+            continue
+        best = {
+            "game_index": k,
+            "n": n,
+            "score_from_here": sc,
+            "baseline_score": base_sc,
+            "baseline_n": base_n,
+            "drop": drop,
+            "min_drop": STOP_RULE_MIN_DROP,
+            "rule": (
+                f"Stop after game {k - 1} of a session: you score "
+                f"{round(base_sc * 100)}% over the first {k - 1} games "
+                f"({base_n} of them) and {round(sc * 100)}% from game {k} "
+                f"onward ({n} games)."
+            ),
+        }
+    return best
 
 
 # ------------------------------------------------------------------- premoves
@@ -713,9 +835,13 @@ def build_categories(games: Sequence[Game]) -> dict[str, Any]:
     for color in COLORS:
         sel = [g for g in games if g.analyzed and g.color == color]
         counts, punish, sev_mix, moves = _tag_stats([(g.plies, g.idx) for g in sel], user=True)
-        # peer pool: the opponents we faced in those games (the other color)
+        # Peer pool: opponents who were themselves playing *color*. Those live in
+        # the games the user played as the OTHER color — comparing the user's
+        # white play against opponents playing black would be comparing two
+        # different games of chess (white and black do not blunder alike).
+        peer_src = [g for g in games if g.analyzed and g.color != color]
         peer_counts, _pp, _ps, peer_moves = _tag_stats(
-            [(g.plies, g.idx) for g in sel], user=False
+            [(g.plies, g.idx) for g in peer_src], user=False
         )
         rows, dropped = [], []
         for key, n in counts.most_common():
@@ -896,7 +1022,10 @@ def build_leak_candidates(
     premoves: dict[str, Any],
     categories: dict[str, Any],
 ) -> dict[str, list[dict[str, Any]]]:
-    """All candidate leaks per color, ranked by estimated rating impact.
+    """All candidate leaks, ranked by estimated rating impact.
+
+    Keyed by ``white`` / ``black`` plus :data:`GLOBAL_LEAKS` for the leaks that
+    have no color (they are computed over the whole dataset).
 
     Impact = frequency x punish_rate x severity weight, on a per-100-user-moves
     basis. The clock leak is force-promoted above every tactical category when
@@ -959,44 +1088,6 @@ def build_leak_candidates(
                 "impact": 8.0 * float(s["median_next_elapsed"] or 0),
             })
 
-        # -- tilt ------------------------------------------------------------
-        stop = sessions.get("stop_rule")
-        if stop:
-            cands.append({
-                "leak_id": f"session_tilt_{color}",
-                "title": "Score collapses late in a session",
-                "n": stop["n"],
-                "rate": stop["score_from_here"],
-                "punish_rate": None,
-                "peer_multiple": None,
-                "habit": stop["rule"],
-                "drill_categories": ["blunder_check"],
-                "detail": stop,
-                "impact": 60.0 * (STOP_RULE_SCORE - stop["score_from_here"]),
-            })
-
-        # -- premoves --------------------------------------------------------
-        pr = premoves.get("premove_blunder_rate") or {}
-        npr = premoves.get("non_premove_blunder_rate") or {}
-        if (pr.get("n") or 0) >= 5 and pr.get("rate") and npr.get("rate") and \
-                pr["rate"] > 1.5 * npr["rate"]:
-            cands.append({
-                "leak_id": f"premove_discipline_{color}",
-                "title": "Premoves blunder far more often than played moves",
-                "n": pr["d"],
-                "rate": pr["rate"],
-                "punish_rate": None,
-                "peer_multiple": round(pr["rate"] / npr["rate"], 3),
-                "habit": (
-                    "Never premove a recapture when the opponent can check or take "
-                    "something else first."
-                ),
-                "drill_categories": ["blunder_check"],
-                "detail": {"premove_blunders": pr["n"],
-                           "unsafe_premoves": premoves.get("unsafe_premoves_n")},
-                "impact": 50.0 * (pr["rate"] - npr["rate"]),
-            })
-
         # -- tactical categories ---------------------------------------------
         for row in categories.get(color, []):
             if row["n"] < MIN_CATEGORY_N:
@@ -1020,6 +1111,51 @@ def build_leak_candidates(
 
         cands.sort(key=lambda c: (-c["impact"], c["leak_id"]))
         out[color] = cands
+
+    # -- colorless leaks -----------------------------------------------------
+    # Session tilt and premove discipline are computed over the whole dataset;
+    # emitting them under white AND black printed the identical row twice and
+    # ate a color slot that a genuinely color-specific leak had earned.
+    glob: list[dict[str, Any]] = []
+
+    stop = sessions.get("stop_rule")
+    if stop:
+        glob.append({
+            "leak_id": "session_tilt",
+            "title": "Score collapses late in a session",
+            "n": stop["n"],
+            "rate": stop["score_from_here"],
+            "punish_rate": None,
+            "peer_multiple": None,
+            "habit": stop["rule"],
+            "drill_categories": ["blunder_check"],
+            "detail": stop,
+            "impact": 60.0 * float(stop.get("drop") or 0.0),
+        })
+
+    pr = premoves.get("premove_blunder_rate") or {}
+    npr = premoves.get("non_premove_blunder_rate") or {}
+    if (pr.get("n") or 0) >= 5 and pr.get("rate") and npr.get("rate") and \
+            pr["rate"] > 1.5 * npr["rate"]:
+        glob.append({
+            "leak_id": "premove_discipline",
+            "title": "Premoves blunder far more often than played moves",
+            "n": pr["d"],
+            "rate": pr["rate"],
+            "punish_rate": None,
+            "peer_multiple": round(pr["rate"] / npr["rate"], 3),
+            "habit": (
+                "Never premove a recapture when the opponent can check or take "
+                "something else first."
+            ),
+            "drill_categories": ["blunder_check"],
+            "detail": {"premove_blunders": pr["n"],
+                       "unsafe_premoves": premoves.get("unsafe_premoves_n")},
+            "impact": 50.0 * (pr["rate"] - npr["rate"]),
+        })
+
+    glob.sort(key=lambda c: (-c["impact"], c["leak_id"]))
+    out[GLOBAL_LEAKS] = glob
     return out
 
 
@@ -1087,10 +1223,11 @@ def build_summary(games: Sequence[Game], cfg: dict[str, Any], *, generated_at: s
     candidates = build_leak_candidates(
         games, loss_causes, time_usage, sessions, premoves, categories
     )
-    top_leaks = {
-        c: [{k: v for k, v in item.items() if k != "impact"} for item in candidates[c][:3]]
-        for c in COLORS
-    }
+    def _strip(items, limit):
+        return [{k: v for k, v in item.items() if k != "impact"} for item in items[:limit]]
+
+    top_leaks = {c: _strip(candidates.get(c) or [], 3) for c in COLORS}
+    top_leaks[GLOBAL_LEAKS] = _strip(candidates.get(GLOBAL_LEAKS) or [], MAX_GLOBAL_LEAKS)
     meta = build_meta(games, cfg)
     meta["generated_at"] = generated_at
     summary = {
@@ -1111,7 +1248,7 @@ def build_summary(games: Sequence[Game], cfg: dict[str, Any], *, generated_at: s
 def leak_rate_index(candidates: dict[str, list[dict]]) -> dict[str, dict[str, Any]]:
     """``{leak_id: {"n", "rate"}}`` over every candidate (not just the top 3)."""
     out = {}
-    for color in COLORS:
+    for color in (*COLORS, GLOBAL_LEAKS):
         for c in candidates.get(color, []):
             out[c["leak_id"]] = {"n": c["n"], "rate": c["rate"], "title": c["title"]}
     return out
@@ -1141,7 +1278,7 @@ def build_trend(
     all_index = leak_rate_index(all_candidates)
 
     leaks: dict[str, list] = {}
-    for color in COLORS:
+    for color in (*COLORS, GLOBAL_LEAKS):
         rows = []
         for old in (baseline.get("top_leaks") or {}).get(color, []):
             lid = old.get("leak_id")
@@ -1176,7 +1313,14 @@ def build_trend(
 
 
 def _snapshot_cutoff(baseline: dict[str, Any]) -> int | None:
-    """Epoch seconds for the end of the baseline snapshot's date range."""
+    """Epoch seconds for the **end** of the baseline snapshot's date range.
+
+    ``date_range.to`` is a UTC *day*, and every game played on that day is part
+    of the baseline. Parsing it gives midnight at the *start* of that day, so
+    the cutoff is midnight + one day — otherwise the rest of the baseline's own
+    last day would be counted as "played since the baseline" and both sides of
+    the trend would contain the same games.
+    """
     rng = ((baseline.get("meta") or {}).get("date_range") or {}).get("to")
     if not rng:
         return None
@@ -1186,4 +1330,4 @@ def _snapshot_cutoff(baseline: dict[str, Any]) -> int | None:
         d = datetime.strptime(rng, "%Y-%m-%d").replace(tzinfo=timezone.utc)
     except ValueError:
         return None
-    return int(d.timestamp())
+    return int(d.timestamp()) + 86400

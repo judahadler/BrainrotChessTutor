@@ -65,6 +65,11 @@ def _args_analyze(p: argparse.ArgumentParser) -> None:
     p.add_argument("--force", action="store_true", help="re-analyze even if cached")
 
 
+def _args_retag(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--dry-run", action="store_true", help="report changes, write nothing")
+    p.add_argument("--uuid", default=None, help="retag a single game by uuid")
+
+
 def _args_patterns(p: argparse.ArgumentParser) -> None:
     p.add_argument("--no-snapshot", action="store_true", help="skip patterns/history write")
 
@@ -82,7 +87,9 @@ def _args_verify(p: argparse.ArgumentParser) -> None:
 
 
 def _args_serve(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--port", type=int, default=8765)
+    # keep in step with chesscoach.commands.serve.DEFAULT_PORT — this baseline is
+    # what `run`/`namespace_for` see when serve's own add_arguments hasn't run
+    p.add_argument("--port", type=int, default=8642)
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--open", action="store_true", help="open the viewer in a browser")
 
@@ -104,6 +111,7 @@ COMMANDS: dict[str, tuple[str | None, str, Callable[[argparse.ArgumentParser], N
     "doctor":   ("doctor",   "check python, deps, Stockfish, config, data dirs", _args_doctor),
     "download": ("download", "fetch monthly archives and build games/index.json", _args_download),
     "analyze":  ("analyze",  "two-tier Stockfish analysis of every ply", _args_analyze),
+    "retag":    ("retag",    "recompute severity/tags of analyzed games (no engine)", _args_retag),
     "patterns": ("patterns", "aggregate analysis into patterns/summary.json", _args_patterns),
     "drills":   ("drills",   "generate drills.json + viewer/drills.js", _args_drills),
     "report":   ("report",   "write the deterministic coach report", _args_report),
@@ -175,6 +183,12 @@ def build_parser() -> tuple[argparse.ArgumentParser, argparse._SubParsersAction]
         sp = sub.add_parser(
             name, help=helptext, description=helptext, conflict_handler="resolve"
         )
+        # accepted on either side of the subcommand: unknown flags are now an
+        # error, so `patterns -v` has to mean what it looks like it means.
+        # SUPPRESS keeps the subparser from clobbering a top-level `-v patterns`
+        # with its own default when the flag is only given up front.
+        sp.add_argument("-v", "--verbose", action="store_true",
+                        default=argparse.SUPPRESS, help="chattier output")
         add_args(sp)
         sp.set_defaults(command=name)
     return parser, sub
@@ -189,17 +203,22 @@ def _peek_command(argv: Sequence[str]) -> str | None:
     return None
 
 
-def _augment(sub: argparse._SubParsersAction, name: str) -> None:
-    """Let the command module register its own flags, if it exists."""
+def _augment(sub: argparse._SubParsersAction, name: str) -> bool:
+    """Let the command module register its own flags, if it exists.
+
+    Returns True when the command module was importable — i.e. when its flag set
+    is complete and an unrecognized argument really is a user error.
+    """
     try:
         module = _import_command(name)
     except Exception:
-        return
+        return False
     if module is None:
-        return
+        return False
     adder = getattr(module, "add_arguments", None)
     if callable(adder):
         adder(sub.choices[name])
+    return True
 
 
 def namespace_for(sub: argparse._SubParsersAction, name: str, **overrides) -> argparse.Namespace:
@@ -211,8 +230,10 @@ def namespace_for(sub: argparse._SubParsersAction, name: str, **overrides) -> ar
     ns = argparse.Namespace()
     parser = sub.choices[name]
     for action in parser._actions:
-        if action.dest not in (argparse.SUPPRESS, "help"):
-            setattr(ns, action.dest, action.default)
+        if action.dest in (argparse.SUPPRESS, "help") or action.default is argparse.SUPPRESS:
+            continue
+        setattr(ns, action.dest, action.default)
+    ns.verbose = False
     ns.command = name
     for key, value in overrides.items():
         setattr(ns, key, value)
@@ -272,15 +293,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser, sub = build_parser()
 
     name = _peek_command(argv)
+    resolved = False
     if name and name != "run":
-        _augment(sub, name)
+        resolved = _augment(sub, name)
 
     args, extra = parser.parse_known_args(argv)
-    if extra and getattr(args, "command", None) not in (None, "run"):
-        # a not-yet-implemented module can't declare its flags; keep them around
-        setattr(args, "extra_args", extra)
-    elif extra:
-        parser.error(f"unrecognized arguments: {' '.join(extra)}")
+    if extra:
+        command = getattr(args, "command", None)
+        if command and command != "run" and not resolved:
+            # a not-yet-implemented module can't declare its flags; keep them
+            # around instead of rejecting arguments it never got to see
+            setattr(args, "extra_args", extra)
+        else:
+            # the module resolved (or this is `run`), so its flag set is complete
+            # and a leftover argument is a typo, not an extension point
+            parser.error(f"unrecognized arguments: {' '.join(extra)}")
 
     if not getattr(args, "command", None):
         parser.print_help()

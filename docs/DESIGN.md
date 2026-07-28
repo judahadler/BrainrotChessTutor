@@ -35,6 +35,7 @@ bridge instead of `file://` localStorage hacks.
 ```
 download ──> data/raw/YYYY-MM.json + data/games/index.json
 analyze  ──> data/analysis/games/{uuid}.json  (two-tier, resumable, deterministic)
+retag    ──> rewrites those files' severity/tags from stored fields (no engine)
 patterns ──> data/patterns/summary.json (+ history/<date>.json snapshot)
 drills   ──> data/drills/drills.json + viewer/drills.js  (merges explanations.json)
 report   ──> data/reports/coach-report.md  (deterministic tables; Claude narrates on top)
@@ -74,11 +75,23 @@ verify   ──> re-analyzes a random sample deeper; prints label-flip rate
     `.score()` calls (which return None on mate) are forbidden outside it.
     Evals stored white-POV cp with explicit mate encoding; win-prob deltas
     computed from the mover's perspective.
+- `retag` — replays the **pure** taxonomy layer (`categories.classify` +
+  `severity_for`) over every existing analysis file using only fields those
+  files already store. No engine, no network, atomic per-file rewrites. A
+  taxonomy fix reaches historical games in seconds instead of needing
+  `analyze --force`. Limitation it states honestly: only the first move of each
+  PV is stored, so a `back_rank` sub-label cannot be re-derived — an existing
+  one is carried forward iff its parent mate tag survives, never invented.
 - `patterns` — pure aggregation, see "Metrics". Snapshots to
   `patterns/history/<date>.json`. Every rate ships with `n` and is suppressed or
   flagged below minimum support (n≥20 category, ≥5 games per opening node).
   `summary.json` hard-capped < 50 KB (top-N per axis).
-- `drills` — selection weighted by `frequency × punish_rate × severity × recency`.
+- `drills` — selection weighted by
+  `severity × count × recency × top_leak_boost` (as shipped in
+  `chesscoach/commands/drills.py::score_candidate`: `count` is how often the
+  same position+move recurred, recency is an exponential decay on game age with
+  a floor, and the boost applies to categories `patterns` named as a top leak).
+  Punish rate enters upstream, through which leaks get boosted.
   Regenerating NEVER destroys coaching text: Claude-written explanations live in
   `data/drills/explanations.json` keyed by stable drill id
   (`sha256(fen_normalized + played_uci)[:16]`), merged in at generation.
@@ -95,9 +108,9 @@ verify   ──> re-analyzes a random sample deeper; prints label-flip rate
 
 **1. Loss-cause decomposition (the headline).** % of losses by: checkmated /
 resigned-lost / flagged-while-losing / flagged-while-equal (|eval| < 1) /
-flagged-while-winning (≥ +3). Per color, per rating band of opponent. This
-decides which coaching lever matters for THIS user — a player who flags 45% of
-losses in equal positions gets time-management coaching, not tactics drills.
+flagged-while-winning (≥ +3). Per color. This decides which coaching lever
+matters for THIS user — a player who flags 45% of losses in equal positions
+gets time-management coaching, not tactics drills.
 
 **2. Time usage (from `[%clk]`, zero engine cost).** Per-move elapsed = clk
 delta of consecutive own moves (+increment). `[%clk]` is time remaining AFTER
@@ -109,8 +122,11 @@ vs result correlation.
 
 **3. Sessions & tilt.** Sessions = games gapped < 20 min. Win rate and blunder
 rate by game-index-within-session; after-loss vs after-win; immediate-rematch
-record; hour-of-day. Output one prescriptive stop rule ("expected score goes
-negative after game N").
+record. Output at most one prescriptive stop rule, and only when the late-session
+tail scores **materially below this player's own early-session baseline**
+(≥ 10 points, ≥ 15 games on each side, ≥ 30 games overall). An absolute cutoff
+would fire for everyone who simply loses more than they wins, which is a rating,
+not tilt.
 
 **4. Premoves.** Elapsed ≤ 0.2s in 1+0 ≈ premove. Categories: `premove_blunder`
 (premoved move was a blunder), `unsafe_premove` (opponent had a check/zwischenzug
@@ -128,31 +144,40 @@ drop, thresholds scaled by rating band (default 1200-ish: inaccuracy 10 / mistak
   only, tier-2 only, never standalone triggers.
 - `back_rank` — sub-label: PV ends in mate ≤ 4 delivered by R/Q on the king's
   home rank, king on that rank, ≥2 forward escape squares blocked by own pawns.
-  Marked low-confidence in schema.
+  Marked low-confidence in `docs/SCHEMAS.md` and in `categories.py`
+  (`LOW_CONFIDENCE_TAGS`).
 - `endgame_technique` — blunders where both sides' non-pawn material ≤ R+minor.
 - Phase by non-pawn material (opening = in own opening tree/first 8 full moves;
   suppression: plies < 8 only classified at blunder tier).
-- `time_pressure` is a **rate comparison** (blunder rate < 10s vs ≥ 10s clock,
-  with n and CI), never a count/category.
+- There is **no `time_pressure` tag or category** — time pressure is never a
+  count. What ships instead is the clock-bucket rate comparison in
+  `time_usage`: the per-move seconds curve by move-number bucket, the clock
+  differential vs the opponent by move number (**split by user color**), and
+  the move-10 clock-differential → result split (also per color). Every one of
+  them carries its `n`.
 
 **6. Punish rates & baseline (from opponent-move analysis, same pass).** For each
-category/eval band: how often did opponents actually punish within 2 moves?
-Leaks ranked by `frequency × punish_rate × severity`. Opponent pool = built-in
-peer baseline: "you hang pieces at 1.4× your opposition's rate; your time
-management is 0.8×."
+category: how often did opponents actually punish **within 2 opponent moves** —
+either by playing the stored refutation, or by playing a capture/check that left
+the damage standing? Leaks ranked by `frequency × punish_rate × severity`.
+Opponent pool = built-in peer baseline: "you hang pieces at 1.4× your
+opposition's rate". The peer pool for a color is the opponents who were
+themselves playing **that** color (they live in the games the user played as the
+other color) — comparing your white play to opponents playing black would
+compare two different games.
 
 **7. Openings — user's own opening tree** (positions keyed by first N plies, not
 ECO alone; ECO kept as a friendly label). Per high-traffic node: score, avg
 clock spent to reach, blunder rate immediately after leaving the tree.
-**Repeated-trap detector**: same losing pattern (opponent tactic in the tree)
-suffered ≥ 2×.
 
 **8. Conversion & defense.** Win rate from eval ≥ +3 ("conversion"), save rate
-from ≤ -3, by clock-differential band; average clock remaining when +3 was
-first reached.
+from ≤ -3; average clock remaining when +3 was first reached.
 
-**Output discipline:** the report names exactly **3 leaks** per color (with n,
-rate, peer multiple, and one named habit each). Everything else is drill-down.
+**Output discipline:** the report names at most **3 leaks** per color plus at
+most **2 colorless leaks** (`top_leaks.global` — session tilt, premove
+discipline — which are computed over the whole dataset and would otherwise be
+printed identically under both colors). Each carries n, rate, peer multiple and
+one named habit. Everything else is drill-down.
 
 ## Drills & viewer
 
@@ -210,4 +235,8 @@ data/                  # gitignored entirely
 Repertoire speed-drills (play your line to move 10 on a clock), mouse-speed
 mini-drill, drag-to-move, auto-downloaded Stockfish binaries, static peer-
 baseline tables beyond the opponent pool, full spaced repetition (v1: failed
-drills resurface first).
+drills resurface first), **loss causes split by opponent rating band**,
+**hour-of-day performance**, the **repeated-trap detector** (same opening trap
+suffered ≥ 2×), and **conversion/defense split by clock-differential band** —
+all four need more games per cell than a v1 history provides, so v1 ships the
+un-split versions.

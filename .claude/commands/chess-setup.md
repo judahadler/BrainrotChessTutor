@@ -79,8 +79,10 @@ Run these once analysis is done.
 
 ## 7. Summarize and hand off
 
-Read `data/patterns/summary.json`, specifically `top_leaks.white` and
-`top_leaks.black`. Summarize the top leaks for the user's color(s) in
+Read `data/patterns/summary.json`, specifically `top_leaks.white`,
+`top_leaks.black` and `top_leaks.global` (the last holds colorless leaks —
+session tilt, premove discipline — measured over every game; mention them
+once, not under each color). Summarize the top leaks for the user's color(s) in
 plain language: name, `n`, `rate`, `punish_rate`, `peer_multiple`, and the
 named `habit` for each. Follow the rules in `CLAUDE.md` — quote only
 numbers you can see in the file, respect low sample sizes, hedge

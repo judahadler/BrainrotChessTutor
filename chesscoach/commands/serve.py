@@ -43,6 +43,15 @@ LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", ""})
 VALID_RESULTS = frozenset({"pass", "fail", "timeout"})
 MAX_BODY_BYTES = 64 * 1024
 
+#: Host names a request may claim. Binding loopback is not enough on its own:
+#: a page on any origin can point a DNS name at 127.0.0.1 and reach this server
+#: with whatever Host it likes ("DNS rebinding"), so the Host header is checked
+#: too and anything else is refused outright.
+ALLOWED_HOST_NAMES = frozenset({"localhost", "127.0.0.1", "::1", "[::1]", ""})
+#: Origins allowed to POST. A browser attaches Origin to cross-site writes, so
+#: a foreign page cannot silently append attempts to progress.json.
+ALLOWED_ORIGIN_HOSTS = ALLOWED_HOST_NAMES - {""}
+
 CONTENT_TYPES = {
     ".html": "text/html; charset=utf-8",
     ".js": "text/javascript; charset=utf-8",
@@ -107,6 +116,42 @@ def validate_attempt(raw: Any) -> dict[str, Any]:
     }
 
 
+def host_is_local(host_header: str | None) -> bool:
+    """Is a ``Host:`` header one of the loopback names? (port ignored)
+
+    >>> host_is_local("127.0.0.1:8642"), host_is_local("localhost")
+    (True, True)
+    >>> host_is_local("[::1]:8642"), host_is_local("evil.example.com")
+    (True, False)
+    """
+    return _host_name(host_header) in ALLOWED_HOST_NAMES
+
+
+def origin_is_local(origin: str | None) -> bool:
+    """Is an ``Origin:`` header a loopback origin? ``null`` and junk are not.
+
+    >>> origin_is_local("http://localhost:8642"), origin_is_local("http://[::1]:1")
+    (True, True)
+    >>> origin_is_local("https://evil.example.com"), origin_is_local("null")
+    (False, False)
+    """
+    if not origin:
+        return False
+    parsed = urlparse(origin)
+    if parsed.scheme not in ("http", "https"):
+        return False
+    return _host_name(parsed.netloc) in ALLOWED_ORIGIN_HOSTS
+
+
+def _host_name(value: str | None) -> str:
+    """Host portion of ``host[:port]`` / ``[v6]:port``, lowercased."""
+    host = (value or "").strip().lower()
+    if host.startswith("["):
+        end = host.find("]")
+        return host[: end + 1] if end >= 0 else host
+    return host.rsplit(":", 1)[0] if ":" in host else host
+
+
 def append_attempt(attempt: dict[str, Any]) -> int:
     """Append one validated attempt; returns the new total. Atomic write."""
     with _progress_lock:
@@ -163,7 +208,16 @@ class Handler(BaseHTTPRequestHandler):
 
     # ------------------------------------------------------------------ GET
 
+    def _reject_foreign_host(self) -> bool:
+        """403 + True when the request claims a non-loopback ``Host``."""
+        if host_is_local(self.headers.get("Host")):
+            return False
+        self._error(HTTPStatus.FORBIDDEN, "this server only answers to localhost")
+        return True
+
     def do_GET(self) -> None:  # noqa: N802
+        if self._reject_foreign_host():
+            return
         route = unquote(urlparse(self.path).path)
         if route == "/api/drills":
             return self._json_file(
@@ -199,9 +253,22 @@ class Handler(BaseHTTPRequestHandler):
     # ----------------------------------------------------------------- POST
 
     def do_POST(self) -> None:  # noqa: N802
+        if self._reject_foreign_host():
+            return
         route = unquote(urlparse(self.path).path)
         if route != "/api/progress":
             return self._error(HTTPStatus.NOT_FOUND, f"no such endpoint: {route}")
+        # An Origin header means a browser considered this a cross-context write;
+        # only our own viewer may make it. No Origin at all (curl, same-origin
+        # form-less fetch in older browsers) is left alone deliberately.
+        origin = self.headers.get("Origin")
+        if origin is not None and not origin_is_local(origin):
+            return self._error(HTTPStatus.FORBIDDEN, f"origin not allowed: {origin}")
+        ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if ctype != "application/json":
+            return self._error(
+                HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "Content-Type must be application/json"
+            )
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:

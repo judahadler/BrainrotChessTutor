@@ -14,6 +14,8 @@
 
   var PASS_VERDICTS = { best: 1, good: 1 };
   var RUN_IN_MS = 600;
+  //: seconds granted to click the hanging square after answering "yes"
+  var BLUNDER_CHECK_FOLLOWUP_SECONDS = 3;
 
   var $ = function (id) { return document.getElementById(id); };
 
@@ -215,9 +217,11 @@
     return !el || el.checked;
   }
 
-  function startTimer(seconds) {
+  // keepStart: reuse the original state.started so the recorded ms still covers
+  // the whole drill, even though the countdown itself is a fresh budget
+  function startTimer(seconds, keepStart) {
     stopTimer();
-    state.started = Date.now();
+    if (!keepStart || !state.started) state.started = Date.now();
     if (!timedMode()) {
       // relaxed mode: no countdown, no timeout — time still recorded in ms
       ui.timer.className = 'timerbar';
@@ -294,8 +298,14 @@
       ui.explainH.classList.remove('hidden');
       ui.explain.innerHTML = miniMarkdown(drill.explanation);
     }
+    // only https:// becomes a link — chess.com game URLs are https, and anything
+    // else (javascript:, data:, http:) is shown as inert text instead
     ui.sources.innerHTML = (drill.source_urls || []).map(function (u, i) {
-      return '<a href="' + escapeHtml(u) + '" target="_blank" rel="noopener noreferrer">game ' +
+      var url = String(u == null ? '' : u);
+      if (url.slice(0, 8) !== 'https://') {
+        return '<span class="src-plain">game ' + (i + 1) + ': ' + escapeHtml(url) + '</span>';
+      }
+      return '<a href="' + escapeHtml(url) + '" target="_blank" rel="noopener noreferrer">game ' +
              (i + 1) + ' ↗</a>';
     }).join('');
     ui.reveal.classList.remove('hidden');
@@ -393,6 +403,9 @@
     ui.prompt.textContent = 'Which piece? Click the hanging square.';
     ui.bc.classList.add('hidden');
     board.setMode('square');
+    // a fresh budget for the follow-up: answering "yes" on the last tick of the
+    // 2s yes/no timer used to leave no time at all to point at the piece
+    startTimer(BLUNDER_CHECK_FOLLOWUP_SECONDS, true);
   }
 
   function onSquare(square) {

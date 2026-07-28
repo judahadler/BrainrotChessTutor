@@ -133,6 +133,8 @@ def _print_report(summary, out_path, size, snap_path, *, verbose: bool) -> None:
                   f"{'-' if share is None else f'{share:.0%}'} on the clock")
         for leak in summary["top_leaks"][color]:
             print(f"    leak: {leak['title']} (n={leak['n']})")
+    for leak in summary["top_leaks"].get("global") or []:
+        print(f"  both colors: {leak['title']} (n={leak['n']})")
     if summary.get("trend"):
         t = summary["trend"]
         print(f"  trend baseline {t['baseline_date']} "

@@ -152,6 +152,8 @@ button.ghost { background: transparent; color: var(--muted); }
 .explain code { background: var(--panel-2); padding: 1px 5px; border-radius: 4px; font-size: 13px; }
 .sources { margin-top: 12px; font-size: 13px; }
 .sources a { color: var(--accent); margin-right: 12px; }
+/* non-https source URLs are rendered as inert text, never as links */
+.sources .src-plain { color: var(--muted, #888); margin-right: 12px; word-break: break-all; }
 
 .notice { margin-top: 12px; color: var(--muted); font-size: 13px; min-height: 20px; }
 .notice.warn { color: var(--meh); }

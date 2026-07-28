@@ -104,7 +104,7 @@ def _trend(summary: dict[str, Any], n_snapshots: int) -> list[str]:
            f"({t.get('baseline_games')} games). "
            f"{t.get('games_since_baseline', 0)} games played since.", ""]
     rows = []
-    for color in COLORS:
+    for color in (*COLORS, "global"):
         for leak in (t.get("leaks") or {}).get(color, []):
             basis = {"since_baseline": "games since baseline",
                      "overall": "ALL games (not isolated to games since baseline)",
@@ -189,27 +189,42 @@ def _loss_causes(summary: dict[str, Any]) -> list[str]:
     return out
 
 
+def _leak_lines(leaks: list[dict[str, Any]]) -> list[str]:
+    out: list[str] = []
+    for i, leak in enumerate(leaks, 1):
+        bits = [f"n={leak.get('n')}", f"rate={num(leak.get('rate'), 3)}"]
+        if leak.get("punish_rate") is not None:
+            bits.append(f"punished={pct(leak['punish_rate'])}")
+        if leak.get("peer_multiple") is not None:
+            bits.append(f"vs opposition={num(leak['peer_multiple'])}x")
+        out += [f"**{i}. {leak.get('title')}** — {', '.join(bits)}",
+                "",
+                f"> Habit: {leak.get('habit')}",
+                "",
+                f"Drill categories: `{'`, `'.join(leak.get('drill_categories') or [])}`  ·  "
+                f"id: `{leak.get('leak_id')}`",
+                ""]
+    return out
+
+
 def _leaks(summary: dict[str, Any]) -> list[str]:
     out = ["## Top 3 leaks", ""]
+    top = summary.get("top_leaks") or {}
     for color in COLORS:
-        leaks = (summary.get("top_leaks") or {}).get(color) or []
+        leaks = top.get(color) or []
         out += [f"### As {color}", ""]
         if not leaks:
             out += ["Not enough data to name a leak.", ""]
             continue
-        for i, leak in enumerate(leaks, 1):
-            bits = [f"n={leak.get('n')}", f"rate={num(leak.get('rate'), 3)}"]
-            if leak.get("punish_rate") is not None:
-                bits.append(f"punished={pct(leak['punish_rate'])}")
-            if leak.get("peer_multiple") is not None:
-                bits.append(f"vs opposition={num(leak['peer_multiple'])}x")
-            out += [f"**{i}. {leak.get('title')}** — {', '.join(bits)}",
-                    "",
-                    f"> Habit: {leak.get('habit')}",
-                    "",
-                    f"Drill categories: `{'`, `'.join(leak.get('drill_categories') or [])}`  ·  "
-                    f"id: `{leak.get('leak_id')}`",
-                    ""]
+        out += _leak_lines(leaks)
+    # colorless leaks (session tilt, premove discipline) are measured over the
+    # whole dataset, so they get their own subsection instead of being printed
+    # once per color with identical numbers
+    glob = top.get("global") or []
+    if glob:
+        out += ["### Across both colors", "",
+                "Measured over every game, not per color.", ""]
+        out += _leak_lines(glob)
     return out
 
 
@@ -223,19 +238,29 @@ def _time(summary: dict[str, Any]) -> list[str]:
                  [[c["bucket"], secs(c["median_elapsed"]), str(c["n"])] for c in curve])
     diff = tu.get("clock_diff_curve") or []
     if diff:
-        out += ["Clock differential (you minus opponent):", ""]
-        out += table(["by move", "median diff", "n games"],
-                     [[str(d["move"]), signed(d["median_diff"]), str(d["n"])] for d in diff])
+        out += ["Clock differential (you minus opponent, once you have both made "
+                "that many moves). Split by color: white's opening moves are "
+                "pre-decided and black's are reactions, so the two colors are not "
+                "comparable and the pooled median averages them away.", ""]
+        out += table(["by move", "as white", "n", "as black", "n", "pooled"],
+                     [[str(d["move"]),
+                       signed(((d.get("by_color") or {}).get("white") or {}).get("median_diff")),
+                       str(((d.get("by_color") or {}).get("white") or {}).get("n", 0)),
+                       signed(((d.get("by_color") or {}).get("black") or {}).get("median_diff")),
+                       str(((d.get("by_color") or {}).get("black") or {}).get("n", 0)),
+                       signed(d["median_diff"])] for d in diff])
     m10 = tu.get("move10_diff_vs_result") or {}
     if m10:
-        out += ["Result by move-10 clock:", ""]
-        out += table(["at move 10", "score", "win rate", "n games"],
-                     [[label,
-                       pct((m10.get(key) or {}).get("score"), 1),
-                       pct((m10.get(key) or {}).get("win_rate"), 1),
-                       str((m10.get(key) or {}).get("n", 0))]
-                      for label, key in (("clock ahead", "clock_ahead"),
-                                         ("clock behind", "clock_behind"))])
+        out += ["Result by move-10 clock (per color — being ahead on the clock at "
+                "move 10 is mostly a function of playing white):", ""]
+        rows = []
+        for color in (*COLORS, None):
+            src = m10 if color is None else ((m10.get("by_color") or {}).get(color) or {})
+            for label, key in (("clock ahead", "clock_ahead"), ("clock behind", "clock_behind")):
+                blk = src.get(key) or {}
+                rows.append([color or "pooled", label, pct(blk.get("score"), 1),
+                             pct(blk.get("win_rate"), 1), str(blk.get("n", 0))])
+        out += table(["as", "at move 10", "score", "win rate", "n games"], rows)
     sinks = tu.get("time_sinks") or []
     if sinks:
         out += ["Time sinks (repertoire holes — where the next move costs you most):", ""]
@@ -271,7 +296,8 @@ def _sessions(summary: dict[str, Any]) -> list[str]:
             f"{rm.get('draws', 0)}D, score {pct(rm.get('score'), 1)} (n={rm.get('n', 0)})"]
     stop = s.get("stop_rule")
     out += [f"- **stop rule: {stop['rule']}**" if stop
-            else "- stop rule: not derivable (needs 30+ games and a losing tail)", ""]
+            else "- stop rule: not derivable (needs 30+ games and a tail that scores "
+                 "materially below your own early-session baseline)", ""]
     return out
 
 

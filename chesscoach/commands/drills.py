@@ -152,6 +152,24 @@ def hanging_squares(board: chess.Board, color: chess.Color) -> list[str]:
     return sorted(out)
 
 
+def captured_square(board: chess.Board, move: chess.Move) -> int:
+    """The square the captured piece actually stands on.
+
+    Same as ``move.to_square`` for every capture except **en passant**, where the
+    victim sits one rank behind the destination. The blunder-check drill asks the
+    user to click the hanging piece, so pointing at the empty landing square
+    would make a correct answer impossible.
+
+    >>> b = chess.Board("4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 2")
+    >>> chess.square_name(captured_square(b, chess.Move.from_uci("e5d6")))
+    'd5'
+    """
+    if board.is_en_passant(move):
+        return chess.square(chess.square_file(move.to_square),
+                            chess.square_rank(move.from_square))
+    return move.to_square
+
+
 def winning_capture_available(board: chess.Board) -> bool:
     """Does the side to move have a capture that plainly wins material?"""
     for move in board.generate_legal_captures():
@@ -405,8 +423,10 @@ def collect_quiet(
     """Positions where the user played a boring, correct middlegame move.
 
     Criteria (all required): tier-1 ``wp_drop`` < 0.03, no tier-2 tags, no
-    severity, phase == middlegame, and **no capture available that wins
-    material** — otherwise the "negative control" would secretly be a tactic.
+    severity, phase == middlegame, **no capture available that wins material**,
+    and **nothing of the user's own hanging** — otherwise the viewer's promise
+    ("Nothing is hanging. Play a sane move.") would be a lie, which is exactly
+    what a negative control cannot afford to be.
     """
     out: list[dict[str, Any]] = []
     seen: set[str] = set()
@@ -441,6 +461,9 @@ def collect_quiet(
             if move not in board.legal_moves:
                 continue
             if winning_capture_available(board):
+                continue
+            # board.turn is the user (this is a user ply's fen_before)
+            if hanging_squares(board, board.turn):
                 continue
             seen.add(did)
             prev_fen, prev_plies = run_in(plies, i, inclusive=False)
@@ -493,7 +516,8 @@ def collect_blunder_check(
             seen.add(did)
             user_color = chess.WHITE if user_white else chess.BLACK
             squares = sorted(
-                {chess.square_name(refut_move.to_square)} | set(hanging_squares(board, user_color))
+                {chess.square_name(captured_square(board, refut_move))}
+                | set(hanging_squares(board, user_color))
             )
             prev_fen, prev_plies = run_in(plies, i, inclusive=True)
             out.append({
