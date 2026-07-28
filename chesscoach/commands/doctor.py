@@ -150,10 +150,50 @@ def check_dirs() -> Check:
     return Check("data dirs", OK, f"{len(paths.ALL_DIRS)} directories under {paths.rel(paths.DATA)}/")
 
 
-def check_data() -> Check:
-    """Informational: how far through the pipeline this checkout is."""
+def _empty_index_hints(cfg: dict) -> list[str]:
+    """The same remedy ``download`` prints, derived from the raw months on disk.
+
+    An empty index with a config present is a dead end, not a "not run yet"
+    state: every later command has nothing to work on and says so in its own
+    dialect. Doctor owes the user the one command that fixes it.
+    """
+    user = cfg.get("display_username") or cfg.get("username") or "NAME"
+    tcs = [str(t) for t in cfg.get("time_controls", [])]
+    try:
+        from . import download as download_mod
+
+        hist = download_mod.raw_time_control_histogram()
+    except Exception:  # noqa: BLE001 — a broken raw dir must not break doctor
+        hist = None
+    if hist:
+        common = hist.most_common(3)
+        total = sum(hist.values())
+        observed = ", ".join(
+            f"{tc} ({100.0 * n / total:.0f}%)" for tc, n in common
+        )
+        return [
+            f"configured time controls: {', '.join(tcs) or '(none)'}",
+            f"your archives are mostly: {observed}",
+            f"python -m chesscoach init --user {user} "
+            f"--time-controls {common[0][0]} --force",
+            "python -m chesscoach download",
+        ]
+    return [
+        f"configured time controls: {', '.join(tcs) or '(none)'} — nothing matched",
+        "python -m chesscoach download --force   # re-fetch, then read the histogram",
+        f"python -m chesscoach init --user {user} --time-controls <yours> --force",
+    ]
+
+
+def check_data(cfg: dict | None = None) -> Check:
+    """How far through the pipeline this checkout is — and whether it is stuck.
+
+    Zero indexed games while a config exists is a **FAIL**: the pipeline cannot
+    move and the fix is a reconfiguration, not patience.
+    """
     from ..jsonio import read_json
 
+    cfg = cfg or {}
     if not paths.INDEX_PATH.exists():
         return Check("game index", WARN, "no data/games/index.json yet",
                      ["python -m chesscoach download"])
@@ -163,6 +203,12 @@ def check_data() -> Check:
         return Check("game index", FAIL, f"unreadable: {exc}",
                      ["python -m chesscoach download --force"])
     n_games = len(index.get("games") or [])
+    if n_games == 0 and cfg:
+        return Check(
+            "game index", FAIL,
+            "0 games indexed — your configured time controls matched nothing",
+            _empty_index_hints(cfg),
+        )
     n_analyzed = (
         len(list(paths.ANALYSIS_GAMES_DIR.glob("*.json")))
         if paths.ANALYSIS_GAMES_DIR.exists()
@@ -180,7 +226,7 @@ def run_checks() -> list[Check]:
     checks.append(check_engine(cfg.get("engine_path") or None))
     checks.append(config_check)
     checks.append(check_dirs())
-    checks.append(check_data())
+    checks.append(check_data(cfg))
     return checks
 
 

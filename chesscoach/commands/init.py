@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import shutil
+from collections import Counter
 
 from .. import api as api_mod
 from .. import config as config_mod
@@ -84,6 +85,80 @@ def _stat_keys_for(time_controls: list[str]) -> list[str]:
     return keys
 
 
+def peek_recent_month(api: api_mod.ChessComAPI, username: str) -> list[dict]:
+    """The user's games from the most recent archive month — **one** request.
+
+    The stats endpoint gives ratings but no per-time-control counts, so the only
+    cheap way to learn "what does this person actually play" is to look at one
+    month of games. Any failure (no archives, network, malformed payload) is
+    swallowed: this is advisory, and ``init`` must never fail because of it.
+    """
+    try:
+        months = api.list_archive_months(username)
+        if not months:
+            return []
+        _month, url = months[-1]
+        payload, _status = api.fetch_month(username, _month, None, url=url, force=True)
+        return [g for g in api_mod.iter_games(payload) if isinstance(g, dict)]
+    except Exception:  # noqa: BLE001 — advisory only
+        return []
+
+
+def time_control_warning(games: list[dict], configured: list[str]) -> list[str]:
+    """Advisory lines when the account's real games don't match *configured*.
+
+    Two separate complaints, because they have different fixes:
+    the dominant **time class** isn't bullet (this tool is bullet-native), or it
+    is bullet but the dominant bullet **control** isn't in the config (so
+    ``download`` would index nothing).
+
+    >>> g = lambda tc, cls: {"time_control": tc, "time_class": cls}
+    >>> time_control_warning([g("180", "blitz")] * 9 + [g("60", "bullet")], ["60"])[0]
+    'warning: 90% of your most recent month is blitz, not bullet.'
+    >>> time_control_warning([g("60+1", "bullet")] * 10, ["60"])[0]
+    'warning: your most common bullet control is 60+1, which is not configured.'
+    >>> time_control_warning([g("60", "bullet")] * 10, ["60"])
+    []
+    >>> time_control_warning([], ["60"])
+    []
+    """
+    if not games:
+        return []
+    classes = Counter(str(g.get("time_class") or "?") for g in games)
+    total = sum(classes.values())
+    dominant_class, class_n = classes.most_common(1)[0]
+    out: list[str] = []
+    if dominant_class != "bullet":
+        out.append(
+            f"warning: {100 * class_n // total}% of your most recent month is "
+            f"{dominant_class}, not bullet."
+        )
+    bullet = Counter(
+        str(g.get("time_control")) for g in games if g.get("time_class") == "bullet"
+    )
+    if bullet:
+        dominant_tc, _n = bullet.most_common(1)[0]
+        if dominant_tc not in set(configured):
+            out.append(
+                f"warning: your most common bullet control is {dominant_tc}, "
+                "which is not configured."
+            )
+    if out:
+        controls = Counter(str(g.get("time_control")) for g in games)
+        top = ", ".join(f"{tc} x{n}" for tc, n in controls.most_common(4))
+        out.append(f"  most recent month: {top}")
+        out.append(f"  configured: {', '.join(configured) or '(none)'}")
+        out.append(
+            "  BrainrotChessTutor is built for bullet; other controls work but the "
+            "clock metrics are calibrated for 1-minute games."
+        )
+        out.append(
+            "  to change: python -m chesscoach init --user NAME "
+            "--time-controls <list> --force"
+        )
+    return out
+
+
 def main(args: argparse.Namespace) -> int:
     paths.ensure_dirs()
 
@@ -134,5 +209,12 @@ def main(args: argparse.Namespace) -> int:
     config_mod.save(cfg)
     print(f"wrote {paths.rel(paths.CONFIG_PATH)}")
     print(f"  time controls: {', '.join(cfg['time_controls'])}")
+
+    # one extra request: does this account actually play what we just configured?
+    for line in time_control_warning(
+        peek_recent_month(api, username), cfg["time_controls"]
+    ):
+        print(line)
+
     print("next: python -m chesscoach doctor && python -m chesscoach download")
     return 0

@@ -1,10 +1,22 @@
 # BrainrotChessTutor
 
 ```bash
-git clone <this repo> && cd BrainrotChessTutor
+git clone https://github.com/judahadler/BrainrotChessTutor.git && cd BrainrotChessTutor
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 .venv/bin/python -m chesscoach doctor   # check Stockfish/Python are set up
 .venv/bin/python -m chesscoach run --user YOURCHESSCOMNAME
+```
+
+**How long that last line takes.** Engine analysis costs roughly **15-25
+seconds per game**, so the default 500-game pass is a *multi-hour background
+job*. For a first look, analyze 30 games (~10 minutes) and run the rest
+later — `analyze` is resumable and never re-analyzes a game it already has:
+
+```bash
+.venv/bin/python -m chesscoach init --user YOURCHESSCOMNAME
+.venv/bin/python -m chesscoach download
+.venv/bin/python -m chesscoach analyze --limit 30
+.venv/bin/python -m chesscoach patterns && .venv/bin/python -m chesscoach report
 ```
 
 ## What it is
@@ -43,6 +55,14 @@ just wants deterministic tables gets the full product:
 .venv/bin/python -m chesscoach init --user YOURNAME
 .venv/bin/python -m chesscoach run --user YOURNAME   # download+analyze+patterns+drills+report
 ```
+
+Every drill ships with an explanation either way. `drills` writes a
+deterministic one built from the drill's own record ("You played Qh4 here and
+it cost 31% win probability. Best was Nf3 (+0.40). Recurring hung piece —
+seen 3×."), tagged `explanation_source: "generated"` and shown in the viewer
+with a small **(auto)** marker. `/chess-coach` *upgrades* those to written
+coaching prose in `data/drills/explanations.json`; it is not a prerequisite,
+and nothing in the CLI path depends on it.
 
 **Guided, coached experience.** Open this repo in Claude Code and type
 `/chess-setup`. Claude walks you through `doctor`, `init`, `download`,

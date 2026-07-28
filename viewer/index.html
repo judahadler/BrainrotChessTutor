@@ -40,12 +40,15 @@
       <span id="chip-count" class="chip subtle hidden">seen 1×</span>
     </div>
     <div id="timer" class="timer"><div id="timerbar" class="timerbar"></div></div>
+    <!-- Directly under the timer, ABOVE the board: a 2-second yes/no drill whose
+         buttons sit below a full-height board is a 2-second drill you have to
+         scroll to answer. -->
+    <div id="bc-buttons" class="bc-buttons hidden">
+      <button type="button" class="bc yes" data-answer="yes">YES — something hangs <kbd>y</kbd></button>
+      <button type="button" class="bc no" data-answer="no">NO — all safe <kbd>n</kbd></button>
+    </div>
     <div id="board" class="boardwrap"></div>
     <div id="prompt" class="prompt">loading…</div>
-    <div id="bc-buttons" class="bc-buttons hidden">
-      <button type="button" class="bc yes" data-answer="yes">YES — something hangs</button>
-      <button type="button" class="bc no" data-answer="no">NO — all safe</button>
-    </div>
   </section>
 
   <section class="right">
@@ -64,7 +67,8 @@
 
 <footer class="footer">
   <span id="genline">–</span>
-  <span class="keys">keys: <kbd>n</kbd> next · <kbd>←</kbd> <kbd>→</kbd> navigate · <kbd>r</kbd> retry</span>
+  <span class="keys">keys: <kbd>n</kbd> next · <kbd>←</kbd> <kbd>→</kbd> navigate · <kbd>r</kbd> retry ·
+    during a blunder check <kbd>y</kbd>/<kbd>n</kbd> answer yes/no · any key skips the run-in</span>
 </footer>
 
 <script src="vendor/chess.js"></script>

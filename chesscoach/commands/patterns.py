@@ -127,10 +127,15 @@ def _print_report(summary, out_path, size, snap_path, *, verbose: bool) -> None:
           f"({meta['games_analyzed']} analyzed, {meta['user_moves']} user moves)")
     for color in ("white", "black"):
         lc = summary["loss_causes"][color]
-        share = lc["flag_share"]["rate"]
-        if lc["n_losses"]:
-            print(f"  {color}: {lc['n_losses']} losses, "
-                  f"{'-' if share is None else f'{share:.0%}'} on the clock")
+        n = lc["n_losses"]
+        if n:
+            # abandoned and flagged are reported apart everywhere else, so the
+            # console banner may not re-merge them
+            raw = lc.get("raw_causes") or {}
+            flagged = raw.get("timeout", 0) + raw.get("timevsinsufficient", 0)
+            abandoned = (lc.get("abandoned_share") or {}).get("n", 0)
+            print(f"  {color}: {n} losses, {flagged / n:.0%} flagged, "
+                  f"{abandoned / n:.0%} abandoned")
         for leak in summary["top_leaks"][color]:
             print(f"    leak: {leak['title']} (n={leak['n']})")
     for leak in summary["top_leaks"].get("global") or []:

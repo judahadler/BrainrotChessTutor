@@ -79,6 +79,13 @@ serve    → localhost viewer, data/drills/progress.json
    flagged-while-winning) as the user's leading loss cause, lead the
    coaching conversation with clock/premove habits, not tactics drills —
    that's the lever that actually matters for that user right now.
+   **Do not merge abandonment into that story.** `abandonment_{color}` and
+   `clock_flagging_{color}` are separate leaks (`docs/SCHEMAS.md`) because
+   they need opposite advice: abandonment is "finish your games", flagging
+   is "move faster" — and flagging is only "move faster" when the leak's
+   `detail.clock_is_cause_not_symptom` is true. When it is false the flagged
+   losses were already lost positions and the honest prescription is piece
+   safety first. Say which one you are looking at.
 7. **Command style.** When telling the user (or running yourself) a
    `chesscoach` command, use `.venv/bin/python -m chesscoach ...` if `.venv/`
    exists in the repo, otherwise fall back to `python3 -m chesscoach ...`.

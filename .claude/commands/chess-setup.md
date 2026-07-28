@@ -56,17 +56,18 @@ did this and why.
 
 ## 5. Analyze
 
-Before running, warn the user: analysis takes roughly **30-60 seconds per
-10 games** depending on machine speed, since it's a two-tier Stockfish
-pass over every ply of every game. For a first pass, suggest a smaller
-sample:
+Before running, warn the user honestly: analysis takes roughly **15-25
+seconds PER GAME** depending on machine speed, since it's a two-tier
+Stockfish pass over every ply of every game. Suggest a first pass of 30
+games (**~10 minutes**):
 ```
-$PY -m chesscoach analyze --limit 50
+$PY -m chesscoach analyze --limit 30
 ```
-(Adjust the flag name/value if the user wants faster/slower feedback — the
-point is to set expectations before a long-running command, not to force a
-specific number.) Once they're happy with the sample, mention they can
-re-run without `--limit` (or with a larger one) later to cover more games.
+The default (`game_limit`, 500 games) is a **multi-hour background job** —
+say so plainly before anyone starts it, and suggest running it in the
+background or overnight. Once they're happy with the sample, mention they
+can re-run with a larger `--limit` (or none) later; `analyze` is resumable,
+so nothing already analyzed is repeated.
 
 ## 6. Patterns, drills, report
 

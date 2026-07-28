@@ -65,8 +65,24 @@ FALLBACK_DEPTH = 6
 MIN_RECURRENCE_SEEN = 3
 MIN_RECURRENCE_ERRORS = 2
 MAX_RECURRENCE = 10
-#: flagging share of losses above which a clock leak outranks every tactical one.
-FLAG_DOMINANCE = 0.40
+#: Impact scales for the *behavioural* leaks. These are not punish-rate leaks —
+#: nobody has to punish an abandoned board — so they cannot borrow the tactical
+#: formula (rate x punish_rate x severity). They are put on the same numeric
+#: scale as it instead, so a dominant abandonment share genuinely outranks a
+#: generic blunder rate rather than winning by a hard-coded promotion.
+#: An abandoned loss is a guaranteed zero with no chess content in it at all,
+#: which is why it carries the heavier per-unit weight.
+ABANDON_IMPACT_SCALE = 400.0
+FLAG_IMPACT_SCALE = 300.0
+#: Flagging is discounted when the flagged losses were already lost positions:
+#: then the clock is downstream of the blunders and shouldn't be leak #1.
+FLAG_QUALITY_FLOOR = 0.30
+#: conversion leak gate: needs this many +3 positions, below this win rate.
+CONVERSION_MIN_N = 10
+CONVERSION_MAX_RATE = 0.75
+#: what a competent conversion rate would look like; the gap is the impact.
+CONVERSION_TARGET = 0.90
+CONVERSION_IMPACT_SCALE = 8.0
 
 #: severities that count as "a blunder" for coarse rate comparisons (sessions,
 #: premoves, post-book): tier-1 screens are included because those rates are
@@ -87,7 +103,7 @@ COLORS = ("white", "black")
 #: no color of their own (session tilt, premove discipline).
 GLOBAL_LEAKS = "global"
 #: How many colorless leaks the report is allowed to name.
-MAX_GLOBAL_LEAKS = 2
+MAX_GLOBAL_LEAKS = 3
 
 
 # ------------------------------------------------------------------- tiny math
@@ -1021,50 +1037,95 @@ def build_leak_candidates(
     sessions: dict[str, Any],
     premoves: dict[str, Any],
     categories: dict[str, Any],
+    conversion: dict[str, Any] | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
     """All candidate leaks, ranked by estimated rating impact.
 
     Keyed by ``white`` / ``black`` plus :data:`GLOBAL_LEAKS` for the leaks that
     have no color (they are computed over the whole dataset).
 
-    Impact = frequency x punish_rate x severity weight, on a per-100-user-moves
-    basis. The clock leak is force-promoted above every tactical category when
-    flagging accounts for > 40% of that color's losses — that hierarchy (fix the
-    clock before the tactics) is the point of the design.
+    Tactical impact = frequency x punish_rate x severity weight, on a
+    per-100-user-moves basis. Behavioural leaks (abandonment, flagging, tilt,
+    premoves, conversion) carry ``punish_rate = None``: there is nobody to
+    punish an abandoned board, and a literal 1.0 there used to auto-win the
+    ranking. They are scored on their own share-of-losses terms, scaled onto the
+    same numeric range so the comparison is real rather than decreed.
+
+    Abandonment and flagging are **separate leaks** on purpose. Folding them
+    together produced a headline that prescribed "move faster" to a player whose
+    real problem was closing the tab — two different habits with two different
+    fixes and, in the abandonment case, no drill at all.
     """
     out: dict[str, list[dict[str, Any]]] = {}
     for color in COLORS:
         lc = loss_causes.get(color, {})
-        # dominance is judged on the RAW clock share (known for every game);
-        # the eval split (equal/winning when flagged) only exists for analyzed ones
-        clock_share = (lc.get("clock_share_raw") or {}).get("rate") or 0.0
-        clock_n = (lc.get("clock_share_raw") or {}).get("n") or 0
+        raw = lc.get("raw_causes") or {}
+        n_losses = lc.get("n_losses", 0) or 0
         flag_n = (lc.get("flag_share") or {}).get("n") or 0
-        boost = 1000.0 if clock_share > FLAG_DOMINANCE else 0.0
+        abandoned_n = (lc.get("abandoned_share") or {}).get("n", 0) or 0
+        abandoned_share = (lc.get("abandoned_share") or {}).get("rate") or 0.0
+        # the clock leak proper: the games you actually played and ran out of
+        # time in, WITHOUT the ones you walked away from
+        flagged_n = int(raw.get("timeout", 0)) + int(raw.get("timevsinsufficient", 0))
+        flagged_share = (flagged_n / n_losses) if n_losses else 0.0
         cands: list[dict[str, Any]] = []
 
-        # -- clock: losing on time -----------------------------------------
-        if clock_n >= 3:
-            b = lc.get("buckets", {})
-            eq = (b.get("flagged_equal") or {}).get("n", 0)
-            win = (b.get("flagged_winning") or {}).get("n", 0) + (b.get("flagged_better") or {}).get("n", 0)
+        # -- abandonment: not a time-management problem at all ---------------
+        if abandoned_n >= 3:
             cands.append({
-                "leak_id": f"clock_flagging_{color}",
-                "title": "Losses ending on the clock (timeout or abandoned)",
-                "n": clock_n,
-                "rate": round(clock_share, 4),
-                "punish_rate": 1.0,
+                "leak_id": f"abandonment_{color}",
+                "title": "Games you abandoned",
+                "n": abandoned_n,
+                "rate": round(abandoned_share, 4),
+                "punish_rate": None,
                 "peer_multiple": None,
                 "habit": (
+                    f"Finish your games: {abandoned_n} of your losses as {color} were "
+                    "abandoned boards — closing the tab is a guaranteed zero."
+                ),
+                "drill_categories": [],
+                "detail": {"abandoned": abandoned_n, "of_losses": n_losses},
+                "impact": ABANDON_IMPACT_SCALE * abandoned_share,
+            })
+
+        # -- clock: flagged while still playing -------------------------------
+        if flagged_n >= 3:
+            b = lc.get("buckets", {})
+            eq = (b.get("flagged_equal") or {}).get("n", 0)
+            win = ((b.get("flagged_winning") or {}).get("n", 0)
+                   + (b.get("flagged_better") or {}).get("n", 0))
+            losing = (b.get("flagged_losing") or {}).get("n", 0)
+            # was the clock the cause, or the symptom? only the analyzed flagged
+            # losses can say, and they are the ones that decide the prescription
+            clock_is_cause = (eq + win) > losing
+            if clock_is_cause:
+                habit = (
                     "When your clock hits 15 seconds, stop calculating and move on "
                     "instinct — a played move beats a proven one."
-                ),
-                "drill_categories": ["blunder_check", "quiet"],
+                )
+                drills = ["blunder_check", "quiet"]
+            else:
+                habit = (
+                    "You lose the position before you lose the clock — the clock leak "
+                    "is downstream of the blunders; drill piece safety first."
+                )
+                drills = ["blunder_check"]
+            quality = max(FLAG_QUALITY_FLOOR, (eq + win) / max(flag_n, 1))
+            cands.append({
+                "leak_id": f"clock_flagging_{color}",
+                "title": "Losses where your clock ran out",
+                "n": flagged_n,
+                "rate": round(flagged_share, 4),
+                "punish_rate": None,
+                "peer_multiple": None,
+                "habit": habit,
+                "drill_categories": drills,
                 "detail": {"flagged_equal": eq, "flagged_ahead_or_winning": win,
-                           "abandoned": ((lc.get("abandoned_share") or {}).get("n", 0)),
-                           "of_losses": lc.get("n_losses", 0),
+                           "flagged_losing": losing,
+                           "clock_is_cause_not_symptom": clock_is_cause,
+                           "of_losses": n_losses,
                            "eval_split_from_analyzed_losses": flag_n},
-                "impact": boost + 100.0 * clock_share * (1.0 + (eq + win) / max(flag_n, 1)),
+                "impact": FLAG_IMPACT_SCALE * flagged_share * quality,
             })
 
         # -- time sinks -----------------------------------------------------
@@ -1154,6 +1215,44 @@ def build_leak_candidates(
             "impact": 50.0 * (pr["rate"] - npr["rate"]),
         })
 
+    # -- conversion: winning positions that don't become wins ----------------
+    # Colorless (it is measured over every analyzed game) and behavioural, so it
+    # sits with the other two rather than eating a per-color slot.
+    conv = conversion or {}
+    wfp = conv.get("win_from_plus3") or {}
+    conv_d, conv_rate = wfp.get("d") or 0, wfp.get("rate")
+    if conv_d >= CONVERSION_MIN_N and conv_rate is not None and conv_rate < CONVERSION_MAX_RATE:
+        clk = conv.get("avg_clock_at_plus3") or {}
+        m10 = (time_usage.get("move10_diff_vs_result") or {}).get("by_color") or {}
+        glob.append({
+            "leak_id": "conversion",
+            "title": "Winning positions you don't convert",
+            "n": conv_d,
+            "rate": round(conv_rate, 4),
+            "punish_rate": None,
+            "peer_multiple": None,
+            "habit": (
+                "Up +3 is a technique problem, not a calculation problem: trade pieces, "
+                "premove the recaptures, and spend the clock you just saved on the "
+                "one move that matters."
+            ),
+            "drill_categories": ["blunder_check", "quiet"],
+            "detail": {
+                "won": wfp.get("n", 0), "reached_plus3": conv_d,
+                "avg_clock_at_plus3_seconds": clk.get("seconds"),
+                "avg_clock_at_plus3_n": clk.get("n", 0),
+                "move10_clock_ahead_score": {
+                    c: ((m10.get(c) or {}).get("clock_ahead") or {}).get("score")
+                    for c in COLORS
+                },
+                "move10_clock_behind_score": {
+                    c: ((m10.get(c) or {}).get("clock_behind") or {}).get("score")
+                    for c in COLORS
+                },
+            },
+            "impact": CONVERSION_IMPACT_SCALE * (CONVERSION_TARGET - conv_rate) * conv_d,
+        })
+
     glob.sort(key=lambda c: (-c["impact"], c["leak_id"]))
     out[GLOBAL_LEAKS] = glob
     return out
@@ -1221,7 +1320,7 @@ def build_summary(games: Sequence[Game], cfg: dict[str, Any], *, generated_at: s
     recurrence = build_recurrence(games)
     conversion = build_conversion(games)
     candidates = build_leak_candidates(
-        games, loss_causes, time_usage, sessions, premoves, categories
+        games, loss_causes, time_usage, sessions, premoves, categories, conversion
     )
     def _strip(items, limit):
         return [{k: v for k, v in item.items() if k != "impact"} for item in items[:limit]]

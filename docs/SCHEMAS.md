@@ -98,7 +98,7 @@ Top-level keys: `meta` (games, moves, date range, rating band, engine),
 `openings` {white:[{node_san_line, eco, n_games, score, avg_clock_to_reach, post_book_blunder_rate}], black:[...]},
 `recurrence` [{fen_class, n_seen, n_errors, example_game_urls}],
 `conversion` {win_from_plus3, save_from_minus3, avg_clock_at_plus3},
-`top_leaks` {white:[3 max], black:[3 max], global:[2 max]} — each {leak_id, title, n, rate, punish_rate, peer_multiple, habit, drill_categories[]},
+`top_leaks` {white:[3 max], black:[3 max], global:[3 max]} — each {leak_id, title, n, rate, punish_rate, peer_multiple, habit, drill_categories[]},
 `trend` (only when a older history snapshot exists).
 Snapshots: same shape at `data/patterns/history/YYYY-MM-DD.json`.
 
@@ -158,10 +158,34 @@ color** (i.e. the opponent plies of the user's games with the other color).
 that were observed but fell below `min_n` (20) and were therefore kept out of
 `categories.{color}`. Present so a reader can tell "not measured" from "zero".
 
-`top_leaks.global` — up to 2 leaks that are computed over the **whole** dataset
-and have no color: `session_tilt` and `premove_discipline`. Same item shape as
-the per-color lists (`leak_id` has no color suffix). They must be reported once,
-in an "across both colors" section — never duplicated under white and black.
+`top_leaks.global` — up to 3 leaks that are computed over the **whole** dataset
+and have no color: `session_tilt`, `premove_discipline` and `conversion`. Same
+item shape as the per-color lists (`leak_id` has no color suffix). They must be
+reported once, in an "across both colors" section — never duplicated under white
+and black.
+
+`conversion` fires when `conversion.win_from_plus3` has `d >= 10` and
+`rate < 0.75`. Its `detail` carries `avg_clock_at_plus3_seconds` and the move-10
+by-color clock scores, because "I don't convert" and "I have 12 seconds when I
+get there" are the same sentence.
+
+**Clock leaks are two leaks, not one.** `abandonment_{color}` (n = abandoned
+losses) and `clock_flagging_{color}` (n = `timeout` + `timevsinsufficient`
+only) are separate candidates: walking away from a board and running out of
+time on one have nothing in common except the result string, and folding them
+together prescribed "move faster" to a player who was closing the tab.
+`abandonment` has `drill_categories: []` — no drill fixes it.
+`clock_flagging`'s habit is the "move on instinct" one **only** when
+`flagged_equal + flagged_better + flagged_winning > flagged_losing` among the
+analyzed flagged losses; otherwise the clock is downstream of the blunders and
+the habit says so, with `drill_categories: ["blunder_check"]`.
+
+**`punish_rate` is `null` for every behavioural leak** (`abandonment`,
+`clock_flagging`, `session_tilt`, `premove_discipline`, `conversion`). There is
+nobody to punish an abandoned board; the literal `1.0` that used to sit there
+auto-won the impact ranking. Those leaks are ranked on share-of-losses terms
+scaled onto the same numeric range as the tactical `rate x punish_rate x
+severity` score, so the comparison is earned rather than decreed.
 
 `summary.trend` — present only when `patterns` found an older snapshot in
 `data/patterns/history/`. Shape:
@@ -197,12 +221,21 @@ when either side is missing.
    "graded_moves": {"g1f3": "best", "b1c3": "good", "d8h4": "same_mistake", "f2f4": "mistake"},
       // verdicts: best|good|inaccuracy|mistake|same_mistake ; anything absent = "not analyzed"
    "blunder_check": null,           // for type=blunder_check: {"answer": true, "squares": ["e5"]}
-   "explanation": ""                // merged from explanations.json; generators never author this
+   "explanation": "...",            // explanations.json when present, else a template fallback
+   "explanation_source": "coach"    // "coach" = explanations.json, "generated" = template
   }
 ]}
 ```
 `data/drills/explanations.json`: `{"<drill_id>": "markdown text", ...}` — written
 ONLY by Claude (/chess-coach); `drills` merges, never deletes.
+
+`explanation` is **never empty**. When `explanations.json` has no entry for a
+drill, `drills.fallback_explanation()` builds a one-or-two-sentence explanation
+from fields already in the record (played SAN, wp_loss, top multipv line,
+category, count / hanging squares) and stamps
+`explanation_source: "generated"`. The viewer renders a subtle `(auto)` tag on
+those. The CLI-only path must be pedagogically complete on its own;
+`/chess-coach` upgrades the text, it is not a prerequisite for having any.
 `data/drills/progress.json`: `{"attempts": [{"drill_id","ts","result":"pass|fail|timeout","move_uci","ms"}]}`
 — written by `serve` (POST /api/progress) or by Claude during /chess-practice.
 

@@ -41,6 +41,7 @@
     streak: 0,
     session: { pass: 0, total: 0 },
     bcChoice: null,
+    skipRunIn: null,    // set during `runin`; any input calls it to jump ahead
   };
 
   var board = null;
@@ -66,11 +67,29 @@
     }).join('');
   }
 
-  function formatEval(ev) {
+  /* Evals in the drill record are WHITE-POV (docs/SCHEMAS.md). Printing them
+     raw meant that on a black drill the engine's best line showed as a negative
+     number in the "good" column — the user is told "-1.20" is the move to play.
+     `side` is the side the DRILL is about: for blunder_check that is drill.side
+     (the user), even though the board's side to move is the opponent. */
+  function formatEval(ev, side) {
     if (!ev) return '?';
-    if (ev.mate != null) return '#' + (ev.mate > 0 ? '+' : '') + ev.mate;
+    var flip = side === 'b' ? -1 : 1;
+    if (ev.mate != null) {
+      var m = flip * ev.mate;
+      return '#' + (m > 0 ? '+' : '') + m;
+    }
     if (ev.cp == null) return '?';
-    return (ev.cp >= 0 ? '+' : '') + (ev.cp / 100).toFixed(2);
+    var cp = flip * ev.cp;
+    return (cp >= 0 ? '+' : '') + (cp / 100).toFixed(2);
+  }
+
+  /* `drill.side` is the side to move in `drill.fen`, i.e. whoever plays the
+     moves listed in `multipv` — the user on find_move/quiet, the punishing
+     opponent on blunder_check. Evals are rendered from exactly that side, so a
+     listed line's number always describes the line's own player. */
+  function drilledSide(drill) {
+    return drill && drill.side === 'b' ? 'b' : 'w';
   }
 
   function notice(text, kind) {
@@ -219,8 +238,15 @@
 
   // keepStart: reuse the original state.started so the recorded ms still covers
   // the whole drill, even though the countdown itself is a fresh budget
+  //
+  // The ticker is bound to the run token that was current when it started. A
+  // countdown that outlives its drill — because the user hit next, changed the
+  // filter, or retried — expires into nothing instead of logging a `timeout`
+  // against a drill that is no longer on screen. A `timeout` attempt is only
+  // ever written when the clock really ran out on the drill being shown.
   function startTimer(seconds, keepStart) {
     stopTimer();
+    var token = state.runToken;
     if (!keepStart || !state.started) state.started = Date.now();
     if (!timedMode()) {
       // relaxed mode: no countdown, no timeout — time still recorded in ms
@@ -229,11 +255,15 @@
       return;
     }
     var total = Math.max(1, seconds || 5) * 1000;
-    state.deadline = state.started + total;
+    // the countdown always measures from NOW, never from a start stamp that may
+    // predate the position appearing on screen
+    var deadline = Date.now() + total;
+    state.deadline = deadline;
     ui.timer.className = 'timerbar';
     ui.timer.style.width = '100%';
     state.ticker = setInterval(function () {
-      var left = state.deadline - Date.now();
+      if (token !== state.runToken || state.phase !== 'active') { stopTimer(); return; }
+      var left = deadline - Date.now();
       var frac = Math.max(0, left / total);
       ui.timer.style.width = (frac * 100).toFixed(1) + '%';
       ui.timer.className = 'timerbar' + (frac < 0.34 ? (frac < 0.15 ? ' out' : ' low') : '');
@@ -276,16 +306,18 @@
     ui.reveal.classList.add('hidden');
     ui.played.classList.add('hidden');
     ui.explainH.classList.add('hidden');
+    ui.explainH.textContent = 'Coach';
     ui.explain.innerHTML = '';
     ui.sources.innerHTML = '';
     notice('');
   }
 
   function showReveal(drill) {
+    var pov = drilledSide(drill);
     ui.lines.innerHTML = (drill.multipv || []).map(function (l, i) {
       return '<li class="' + (i === 0 ? 'top' : '') + '"><span class="san">' +
-             escapeHtml(l.san) + '</span><span class="ev">' + escapeHtml(formatEval(l.eval)) +
-             '</span></li>';
+             escapeHtml(l.san) + '</span><span class="ev">' +
+             escapeHtml(formatEval(l.eval, pov)) + '</span></li>';
     }).join('') || '<li class="hint">no lines stored</li>';
 
     if (drill.played_san) {
@@ -296,6 +328,12 @@
     }
     if (drill.explanation) {
       ui.explainH.classList.remove('hidden');
+      // honest provenance: "generated" is the deterministic template drills.py
+      // builds from the record itself, not something a coach wrote
+      var auto = drill.explanation_source === 'generated';
+      ui.explainH.innerHTML = 'Coach' +
+        (auto ? '<span class="auto-tag" title="auto-generated from the drill record — ' +
+                'run /chess-coach for a written explanation">(auto)</span>' : '');
       ui.explain.innerHTML = miniMarkdown(drill.explanation);
     }
     // only https:// becomes a link — chess.com game URLs are https, and anything
@@ -318,15 +356,27 @@
 
   // ---------------------------------------------------------- drill running
 
-  function show(at) {
+  /* Abandon whatever is running: kill the countdown, invalidate every pending
+     callback (run-in steps and tickers both check the token), and leave the
+     runner in a phase where finish() refuses to record. Navigating away from an
+     unanswered drill records NOTHING — it is not a failure, it is a decision
+     not to answer. */
+  function cancelPending() {
     stopTimer();
+    state.runToken += 1;
+    state.phase = 'idle';
+    state.skipRunIn = null;
+  }
+
+  function show(at) {
+    cancelPending();
     state.at = Math.max(0, Math.min(at, state.order.length - 1));
     var drill = current();
     if (!drill) {
       ui.prompt.textContent = 'no drills match this filter.';
       return;
     }
-    var token = ++state.runToken;
+    var token = state.runToken;
     state.phase = 'runin';
     state.bcChoice = null;
     hideReveal();
@@ -344,18 +394,36 @@
 
     var moves = (drill.prev_plies || []).slice();
     var step = function (i) {
-      if (token !== state.runToken) return;          // user navigated away
+      if (token !== state.runToken || state.phase !== 'runin') return;  // navigated away / skipped
       if (i >= moves.length) { begin(drill, token); return; }
       board.playMove(moves[i], { animate: true }).then(function () {
         setTimeout(function () { step(i + 1); }, RUN_IN_MS - 180);
       });
     };
-    if (moves.length) setTimeout(function () { step(0); }, 350);
-    else begin(drill, token);
+    if (moves.length) {
+      // any click or keypress cuts the animation short and starts the drill on
+      // a full, fresh clock — watching the same three plies again is not the
+      // skill being trained
+      state.skipRunIn = function () { begin(drill, token); };
+      ui.prompt.textContent = 'watch… (click or press any key to skip)';
+      setTimeout(function () { step(0); }, 350);
+    } else {
+      begin(drill, token);
+    }
+  }
+
+  /* True when a run-in was pending and has just been skipped. */
+  function skipRunIn() {
+    if (state.phase !== 'runin' || !state.skipRunIn) return false;
+    var fn = state.skipRunIn;
+    state.skipRunIn = null;
+    fn();
+    return true;
   }
 
   function begin(drill, token) {
-    if (token !== state.runToken) return;
+    if (token !== state.runToken || state.phase !== 'runin') return;
+    state.skipRunIn = null;
     // authoritative: the drill FEN, not whatever the run-in ended on
     board.setPosition(drill.fen, { orientation: orientationFor(drill), keepMarks: true });
     state.phase = 'active';
@@ -417,13 +485,21 @@
   }
 
   function finish(result, moveUci, verdict, label) {
-    if (state.phase === 'done') return;
+    // Only a LIVE drill can produce an attempt. Anything that arrives while the
+    // run-in is still playing, after the drill was already answered, or from a
+    // stale callback belonging to a drill the user navigated away from, is
+    // dropped — it must not reach Progress and must not move the counters.
+    if (state.phase !== 'active') return;
+    var drillNow = current();
+    if (!drillNow) return;
     stopTimer();
     state.phase = 'done';
-    var drill = current();
+    var drill = drillNow;
     board.setMode('idle');
     ui.bc.classList.add('hidden');
     ui.prompt.className = 'prompt';
+    // the prompt was still asking a question that had already been answered
+    ui.prompt.textContent = 'answered — n for next';
 
     if (result === 'pass') { state.streak += 1; } else { state.streak = 0; }
     state.session.total += 1;
@@ -523,13 +599,34 @@
     Array.prototype.forEach.call(ui.bc.querySelectorAll('.bc'), function (btn) {
       btn.addEventListener('click', function () { onBlunderAnswer(btn.dataset.answer); });
     });
+    // a click anywhere on the board area skips the run-in
+    $('board').addEventListener('mousedown', function () { skipRunIn(); }, true);
+
     document.addEventListener('keydown', function (ev) {
       if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
       var tag = (ev.target && ev.target.tagName) || '';
       if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
-      if (ev.key === 'n' || ev.key === 'ArrowRight') { ev.preventDefault(); go(1); }
-      else if (ev.key === 'ArrowLeft') { ev.preventDefault(); go(-1); }
-      else if (ev.key === 'r') { ev.preventDefault(); retry(); }
+      var key = ev.key;
+
+      // ordering matters: during a LIVE blunder_check, `n` is the answer "no",
+      // not "next drill". Once the drill is answered (or it is any other type)
+      // `n` goes back to meaning next, which is what the footer says.
+      var drill = current();
+      var liveBlunderCheck = state.phase === 'active' && drill &&
+                             drill.type === 'blunder_check' && state.bcChoice == null;
+      if (liveBlunderCheck && (key === 'y' || key === 'Y')) {
+        ev.preventDefault(); onBlunderAnswer('yes'); return;
+      }
+      if (liveBlunderCheck && (key === 'n' || key === 'N')) {
+        ev.preventDefault(); onBlunderAnswer('no'); return;
+      }
+
+      // any other key during the run-in just skips the animation
+      if (skipRunIn()) { ev.preventDefault(); return; }
+
+      if (key === 'n' || key === 'ArrowRight') { ev.preventDefault(); go(1); }
+      else if (key === 'ArrowLeft') { ev.preventDefault(); go(-1); }
+      else if (key === 'r') { ev.preventDefault(); retry(); }
     });
 
     Progress.load().then(loadPayload).then(function (payload) {

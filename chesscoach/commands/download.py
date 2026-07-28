@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import re
+import sys
 from collections import Counter
 from typing import Any, Iterable
 
@@ -206,8 +207,15 @@ def load_raw_months() -> list[tuple[str, dict[str, Any]]]:
 # ------------------------------------------------------------------- index
 
 
-def build_index(username: str, time_controls: list[str]) -> dict[str, Any]:
-    """Rebuild the index from all raw months; prints the histogram + kept counts."""
+def build_index(
+    username: str, time_controls: list[str]
+) -> tuple[dict[str, Any], Counter]:
+    """Rebuild the index from all raw months; prints the histogram + kept counts.
+
+    Returns ``(index, time_control_histogram)`` — the histogram is over the RAW
+    games (before any filter), so an empty index can be explained back to the
+    user in terms of what their account actually contains.
+    """
     tc_hist: Counter[str] = Counter()
     tc_kept: Counter[str] = Counter()
     drop_reasons: Counter[str] = Counter()
@@ -243,7 +251,7 @@ def build_index(username: str, time_controls: list[str]) -> dict[str, Any]:
         "generated_at": utc_now_iso(),
         "username": username,
         "games": entries,
-    }
+    }, tc_hist
 
 
 def _print_histogram(
@@ -272,6 +280,66 @@ def _print_histogram(
         print("filtered out: " + ", ".join(parts))
 
 
+# ------------------------------------------------------- empty-index remedy
+
+
+def raw_time_control_histogram() -> Counter:
+    """Time-control histogram over every raw game on disk (no filters).
+
+    Used when the index came out empty and by ``doctor``, which has no
+    histogram of its own but still owes the user the exact fix.
+    """
+    hist: Counter[str] = Counter()
+    for _month, payload in load_raw_months():
+        for game in api_mod.iter_games(payload):
+            hist[str(game.get("time_control"))] += 1
+    return hist
+
+
+def empty_index_lines(
+    tc_hist: Counter, user: str, time_controls: list[str], *, top: int = 5
+) -> list[str]:
+    """The blocking dead-end message: what was observed, and the exact fix.
+
+    An empty index is the one failure the whole pipeline cannot recover from, so
+    it never degrades to a warning — it names the account's real time controls
+    and prints the command that reconfigures for the dominant one.
+
+    >>> lines = empty_index_lines(Counter({"180": 40, "60": 3}), "bob", ["999"])
+    >>> lines[0]
+    'error: 0 games indexed — your configured time controls matched nothing.'
+    >>> [l for l in lines if l.startswith('  python -m chesscoach init')]
+    ['  python -m chesscoach init --user bob --time-controls 180 --force']
+    """
+    common = tc_hist.most_common(top)
+    total = sum(tc_hist.values())
+    out = [
+        "error: 0 games indexed — your configured time controls matched nothing.",
+        f"  configured: {', '.join(time_controls) or '(none)'}",
+    ]
+    if not common:
+        out += [
+            "  observed:   nothing — no raw archives on disk for this account.",
+            "  fix: check the username, then re-run:",
+            "  python -m chesscoach download --force",
+        ]
+        return out
+    out.append(f"  observed in your {total} downloaded games (top {len(common)}):")
+    for tc, n in common:
+        pctv = 100.0 * n / total if total else 0.0
+        out.append(f"    {tc:>12}  {n:>6}  ({pctv:4.1f}%)")
+    dominant = common[0][0]
+    out += [
+        f"  fix: reconfigure for your dominant control ({dominant}) and download again:",
+        f"  python -m chesscoach init --user {user} --time-controls {dominant} --force",
+        "  python -m chesscoach download",
+        "  (--time-controls takes a comma-separated list, e.g. "
+        + ",".join(tc for tc, _ in common[:2])
+        + ")",
+    ]
+    return out
+
+
 # --------------------------------------------------------------------- main
 
 
@@ -295,7 +363,7 @@ def main(args: argparse.Namespace) -> int:
         print(f"error: {exc}")
         return 1
 
-    index = build_index(username, time_controls)
+    index, tc_hist = build_index(username, time_controls)
     write_json_atomic(paths.INDEX_PATH, index)
 
     games = index["games"]
@@ -312,7 +380,12 @@ def main(args: argparse.Namespace) -> int:
         if losses:
             print("  loss causes: " + ", ".join(f"{k}={v}" for k, v in losses.most_common()))
     else:
-        print("  (nothing matched the configured time controls — check the histogram above)")
+        print()
+        for line in empty_index_lines(
+            tc_hist, cfg.get("display_username") or username, time_controls
+        ):
+            print(line, file=sys.stderr)
+        return 2
     return 0
 
 

@@ -81,8 +81,10 @@ button.ghost { background: transparent; color: var(--muted); }
 .prompt { margin-top: 12px; color: var(--muted); min-height: 22px; }
 .prompt.alive { color: var(--text); }
 
-.bc-buttons { display: flex; gap: 10px; margin-top: 12px; }
-.bc { flex: 1; padding: 16px; font-size: 15px; font-weight: 600; }
+/* sits between the timer and the board so it is never below the fold */
+.bc-buttons { display: flex; gap: 10px; margin-bottom: 10px; }
+.bc { flex: 1; padding: 12px; font-size: 15px; font-weight: 600; }
+.bc kbd { margin-left: 6px; opacity: .7; }
 .bc.yes { background: #6d3f3c; border-color: #7d4b47; }
 .bc.no { background: #3d5334; border-color: #4a6540; }
 
@@ -148,6 +150,9 @@ button.ghost { background: transparent; color: var(--muted); }
 .lines li.top .san { color: var(--good); }
 
 .played { margin-top: 10px; color: var(--bad); font-size: 14px; }
+/* provenance tag on template-generated explanations (drills.py fallback) */
+.auto-tag { margin-left: 6px; font-size: 11px; font-weight: 400; color: var(--muted);
+            opacity: .75; }
 .explain p { margin: 0 0 8px; }
 .explain code { background: var(--panel-2); padding: 1px 5px; border-radius: 4px; font-size: 13px; }
 .sources { margin-top: 12px; font-size: 13px; }

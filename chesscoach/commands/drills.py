@@ -70,6 +70,23 @@ RECENCY_FLOOR = 0.15
 QUIET_MAX_WP_DROP = 0.03
 QUIET_PHASE = "middlegame"
 
+#: Tier-3 rejection gates for quiet drills. A negative control promises the user
+#: "nothing is hanging, any sane move holds" — a promise the tier-1 screen alone
+#: cannot keep. After deepening, a candidate is thrown away when:
+#:  (a) the top-5 lines spread by more than this in win probability — a big
+#:      spread means there IS something to find, so it is not a negative control;
+#:  (b) the position is already decided by this much either way — "play a sane
+#:      move" is meaningless when the game is over.
+QUIET_MAX_MULTIPV_SPREAD = 0.10
+QUIET_MAX_WP_IMBALANCE = 0.35
+
+#: blunder_check drills may never outnumber the find_move deck by much: they come
+#: from the same mistake pool, so a big ask on small data just repeats it.
+BCHECK_MAX_OVER_FIND = 4
+
+#: rough wall-clock per tier-3 position, for the ETA printed before the run.
+ETA_SECONDS_PER_DRILL = (8.0, 10.0)
+
 PIECE_VALUE = {
     chess.PAWN: 100,
     chess.KNIGHT: 320,
@@ -340,6 +357,37 @@ def deepen(
     return lines, graded, best_wp
 
 
+def quiet_reject_reason(lines: Sequence[dict[str, Any]]) -> str:
+    """Why this deepened position cannot be a quiet negative control, or ``""``.
+
+    The tier-1 screen only knows that the move the user played was boring. It
+    does not know whether the *position* was boring — a position can be dead
+    won, or have one winning idea and four losing ones, and still produce a
+    quiet user move. Both make "nothing is hanging, play a sane move" a lie.
+
+    >>> quiet_reject_reason([{"wp": 0.52}, {"wp": 0.49}, {"wp": 0.47}])
+    ''
+    >>> quiet_reject_reason([{"wp": 0.62}, {"wp": 0.55}, {"wp": 0.40}])
+    'top-3 spread 0.22 > 0.10 — there is something to find'
+    >>> quiet_reject_reason([{"wp": 0.93}, {"wp": 0.92}])
+    'position already decided (wp 0.93)'
+    >>> quiet_reject_reason([{"wp": 0.5}])
+    'only 1 line — not enough to prove the position is quiet'
+    """
+    if len(lines) < 2:
+        return f"only {len(lines)} line{'' if len(lines) == 1 else 's'} — " \
+               "not enough to prove the position is quiet"
+    top = float(lines[0].get("wp") or 0.5)
+    worst = float(lines[-1].get("wp") or 0.5)
+    if abs(top - 0.5) > QUIET_MAX_WP_IMBALANCE:
+        return f"position already decided (wp {top:.2f})"
+    spread_wp = top - worst
+    if spread_wp > QUIET_MAX_MULTIPV_SPREAD:
+        return (f"top-{len(lines)} spread {spread_wp:.2f} > "
+                f"{QUIET_MAX_MULTIPV_SPREAD:.2f} — there is something to find")
+    return ""
+
+
 # ------------------------------------------------------------- candidate mining
 
 
@@ -605,6 +653,81 @@ def interleave(*groups: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
 # ------------------------------------------------------------ record builders
 
 
+def _fmt_eval(ev: dict[str, Any] | None) -> str:
+    """``+1.20`` / ``#+3`` — the same convention the viewer uses, white-POV."""
+    if not isinstance(ev, dict):
+        return "?"
+    if ev.get("mate") is not None:
+        m = int(ev["mate"])
+        return f"#{'+' if m > 0 else ''}{m}"
+    if ev.get("cp") is None:
+        return "?"
+    cp = int(ev["cp"]) / 100.0
+    return f"{'+' if cp >= 0 else ''}{cp:.2f}"
+
+
+def fallback_explanation(drill: dict[str, Any]) -> str:
+    """A deterministic one-or-two-sentence explanation from the drill record.
+
+    ``explanations.json`` is written by Claude and is often absent — a stranger
+    running the CLI alone used to get ``explanation: ""`` and no pedagogy at all.
+    Everything below is already in the record, so this needs no engine, no
+    network and no model; it is deliberately drier than a coach would be.
+
+    >>> fallback_explanation({"type": "quiet", "multipv": [
+    ...     {"san": "Nf3"}, {"san": "d4"}, {"san": "Be2"}, {"san": "h3"}]})
+    'Nothing is hanging here — any solid move (Nf3, d4, Be2) keeps the balance.'
+    >>> fallback_explanation({"type": "blunder_check", "multipv": [{"san": "Rxe5"}],
+    ...                       "blunder_check": {"answer": True, "squares": ["e5"]}})
+    'e5 was hanging: Rxe5 takes it.'
+    >>> fallback_explanation({"type": "blunder_check",
+    ...                       "blunder_check": {"answer": False, "squares": []}})
+    'Nothing was hanging — everything you had was defended or unattacked.'
+    >>> fallback_explanation({"type": "find_move", "played_san": "Qh4", "count": 3,
+    ...     "category": "hung_piece", "wp_loss": 0.31,
+    ...     "multipv": [{"san": "Nf3", "eval": {"cp": 40, "mate": None}}]})
+    'You played Qh4 here and it cost 31% win probability. Best was Nf3 (+0.40). Recurring hung piece — seen 3×.'
+    """
+    lines = drill.get("multipv") or []
+    kind = drill.get("type")
+
+    if kind == "quiet":
+        sans = [str(l.get("san")) for l in lines[:3] if l.get("san")]
+        if not sans:
+            return "Nothing is hanging here — a normal developing move is enough."
+        return (f"Nothing is hanging here — any solid move ({', '.join(sans)}) "
+                "keeps the balance.")
+
+    if kind == "blunder_check":
+        truth = drill.get("blunder_check") or {}
+        if not truth.get("answer"):
+            return ("Nothing was hanging — everything you had was defended or "
+                    "unattacked.")
+        squares = ", ".join(truth.get("squares") or []) or "a piece"
+        top = lines[0].get("san") if lines else None
+        if top:
+            return f"{squares} was hanging: {top} takes it."
+        return f"{squares} was hanging."
+
+    # find_move
+    played = drill.get("played_san") or "your move"
+    bits = [f"You played {played} here"]
+    wp_loss = drill.get("wp_loss") or 0.0
+    if wp_loss:
+        bits.append(f" and it cost {round(wp_loss * 100)}% win probability")
+    sentence = "".join(bits) + "."
+    if lines:
+        best = lines[0]
+        sentence += f" Best was {best.get('san')} ({_fmt_eval(best.get('eval'))})."
+    category = str(drill.get("category") or "").replace("_", " ")
+    count = int(drill.get("count") or 1)
+    if category and count > 1:
+        sentence += f" Recurring {category} — seen {count}×."
+    elif category:
+        sentence += f" Category: {category}."
+    return sentence
+
+
 def _record(**kw: Any) -> dict[str, Any]:
     """A drill record with docs/SCHEMAS.md's exact key set, in schema order."""
     return {
@@ -626,6 +749,9 @@ def _record(**kw: Any) -> dict[str, Any]:
         "graded_moves": kw.get("graded_moves") or {},
         "blunder_check": kw.get("blunder_check"),
         "explanation": kw.get("explanation", ""),
+        # additive: "coach" = merged from explanations.json, "generated" = the
+        # deterministic template above. The viewer tags the latter "(auto)".
+        "explanation_source": kw.get("explanation_source", "generated"),
     }
 
 
@@ -637,8 +763,7 @@ def main(args: argparse.Namespace) -> int:
     count = int(getattr(args, "count", None) or DEFAULT_COUNT)
     quiet_frac = float(getattr(args, "quiet_frac", DEFAULT_QUIET_FRAC) or 0.0)
     quiet_frac = min(max(quiet_frac, 0.0), 0.9)
-    n_quiet = int(round(count * quiet_frac / (1.0 - quiet_frac))) if quiet_frac else 0
-    n_bcheck = max(0, int(getattr(args, "blunder_checks", DEFAULT_BLUNDER_CHECKS)))
+    want_bcheck = max(0, int(getattr(args, "blunder_checks", DEFAULT_BLUNDER_CHECKS)))
     timer = int(getattr(args, "timer", DEFAULT_TIMER) or DEFAULT_TIMER)
     nodes = int(getattr(args, "nodes", None) or cfg.get("drill_nodes") or 1_500_000)
     multipv = int(cfg.get("multipv_drill") or 5)
@@ -667,48 +792,62 @@ def main(args: argparse.Namespace) -> int:
     )
     chosen_mistakes = ranked[:count]
 
+    # The quiet quota follows the deck we could ACTUALLY build, not the deck the
+    # user asked for. Deriving it from --count meant that on thin data (say 8
+    # real mistakes against a request for 30) the 20 quiet controls stayed put
+    # and the deck came out 61% "nothing is happening here" — training the exact
+    # complacency the negative controls exist to prevent.
+    n_find = len(chosen_mistakes)
+    n_quiet = (
+        int(round(n_find * quiet_frac / (1.0 - quiet_frac))) if quiet_frac else 0
+    )
+
     # ------------------------------------------------------ quiet + bcheck pools
     quiet_pool = collect_quiet(analyses, index)
     user_white_by_uuid = {
         str(g.get("uuid")): str(g.get("user_color", "white")).lower().startswith("w")
         for g in analyses
     }
-    chosen_quiet = spread(quiet_pool, n_quiet)
-    used_quiet = {q["id"] for q in chosen_quiet}
+    # quiet candidates in selection order; the tier-3 gate below rejects some, so
+    # the whole pool is kept available as replacement stock
+    quiet_ordered = spread(quiet_pool, len(quiet_pool))
 
+    # blunder checks are drawn from the same mistake material as find_move, so
+    # asking for more than the material supports just repeats positions
+    n_bcheck = min(want_bcheck, n_find // 2 + BCHECK_MAX_OVER_FIND)
     n_true = n_bcheck // 2
     n_false = n_bcheck - n_true
     bc_true = spread(collect_blunder_check(analyses, index), n_true)
-    bc_false: list[dict[str, Any]] = []
-    for quiet in quiet_pool:
-        if len(bc_false) >= n_false:
-            break
-        if quiet["id"] in used_quiet:
-            continue
-        rec = quiet_to_blunder_check(quiet, user_white_by_uuid.get(quiet["uuid"], True))
-        if rec:
-            bc_false.append(rec)
-    blunder_checks = bc_true + bc_false
 
-    total = len(chosen_mistakes) + len(chosen_quiet) + len(blunder_checks)
-    if not total:
+    target = n_find + n_quiet + n_bcheck
+    if not target:
         print("no drill candidates found (no tier-2 mistakes and no quiet plies)", file=sys.stderr)
         return 1
+    lo, hi = ETA_SECONDS_PER_DRILL
     print(
-        f"selected {len(chosen_mistakes)} find_move / {len(chosen_quiet)} quiet / "
-        f"{len(blunder_checks)} blunder_check  (pools: "
-        f"{len(mistakes)} mistakes, {len(quiet_pool)} quiet)"
+        f"planning {n_find} find_move / {n_quiet} quiet / up to {n_bcheck} blunder_check"
+        + (f"  (asked for {want_bcheck}, capped by available material)"
+           if n_bcheck < want_bcheck else "")
+    )
+    print(f"  pools: {len(mistakes)} mistakes, {len(quiet_pool)} quiet positions")
+    print(
+        f"  ETA: ~{target * lo / 60:.0f}-{target * hi / 60:.0f} min "
+        f"({target} positions x ~{lo:.0f}-{hi:.0f}s of tier-3 search each) — "
+        "longer if quiet candidates get rejected and replaced"
     )
 
     # -------------------------------------------------------- tier 3 deepening
     find_records: list[dict[str, Any]] = []
     quiet_records: list[dict[str, Any]] = []
     bc_records: list[dict[str, Any]] = []
+    quiet_rejected = 0
+    used_quiet: set[str] = set()
     done = 0
+    total = target
     try:
         with DrillEngine.from_config(cfg) as eng:
             engine_id = eng.engine_id
-            print(f"tier-3 deepening {total} positions at {nodes:,} nodes ({engine_id})")
+            print(f"tier-3 deepening at {nodes:,} nodes ({engine_id})")
 
             for cand in chosen_mistakes:
                 board = chess.Board(cand.fen)
@@ -727,11 +866,20 @@ def main(args: argparse.Namespace) -> int:
                 done += 1
                 _tick(done, total, verbose)
 
-            for quiet in chosen_quiet:
+            for quiet in quiet_ordered:
+                if len(quiet_records) >= n_quiet:
+                    break
                 board = chess.Board(quiet["fen"])
                 lines, graded, _ = deepen(
                     eng, board, nodes=nodes, multipv=multipv, played_uci=None
                 )
+                reason = quiet_reject_reason(lines)
+                if reason:
+                    quiet_rejected += 1
+                    if verbose:
+                        print(f"  quiet rejected ({reason}): {quiet['fen']}")
+                    continue
+                used_quiet.add(quiet["id"])
                 quiet_records.append(_record(
                     id=quiet["id"], type="quiet", fen=quiet["fen"],
                     side="w" if quiet["fen"].split()[1] == "w" else "b",
@@ -743,6 +891,21 @@ def main(args: argparse.Namespace) -> int:
                 ))
                 done += 1
                 _tick(done, total, verbose)
+
+            # answer=no drills reuse quiet positions the quiet deck didn't take
+            bc_false: list[dict[str, Any]] = []
+            for quiet in quiet_ordered:
+                if len(bc_false) >= n_false:
+                    break
+                if quiet["id"] in used_quiet:
+                    continue
+                rec = quiet_to_blunder_check(
+                    quiet, user_white_by_uuid.get(quiet["uuid"], True)
+                )
+                if rec:
+                    bc_false.append(rec)
+            blunder_checks = bc_true + bc_false
+            total = done + len(blunder_checks)   # exact now that rejections are known
 
             for bc in blunder_checks:
                 board = chess.Board(bc["fen"])
@@ -781,12 +944,19 @@ def main(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         explanations = {}
-    missing = 0
+    generated = 0
     for drill in drills:
         text = explanations.get(drill["id"], "")
-        drill["explanation"] = text if isinstance(text, str) else ""
-        if not drill["explanation"]:
-            missing += 1
+        text = text.strip() if isinstance(text, str) else ""
+        if text:
+            drill["explanation"] = text
+            drill["explanation_source"] = "coach"
+        else:
+            # never ship an empty explanation: the CLI-only path has to stand on
+            # its own, so the record explains itself from its own fields
+            drill["explanation"] = fallback_explanation(drill)
+            drill["explanation_source"] = "generated"
+            generated += 1
 
     payload = {"generated_at": utc_now_iso(), "engine_id": engine_id, "drills": drills}
     write_json_atomic(paths.DRILLS_PATH, payload)
@@ -794,9 +964,25 @@ def main(args: argparse.Namespace) -> int:
 
     print(f"wrote {paths.rel(paths.DRILLS_PATH)} ({len(drills)} drills)")
     print(f"wrote {paths.rel(paths.VIEWER_DRILLS_JS)}")
+    n = len(drills)
     print(
-        f"{missing}/{len(drills)} drills have no explanation"
-        + ("  (write them with /chess-coach)" if missing else "")
+        "final mix: "
+        + "  ".join(
+            f"{label} {k}/{n} ({100 * k / n:.0f}%)"
+            for label, k in (("find_move", len(find_records)),
+                             ("quiet", len(quiet_records)),
+                             ("blunder_check", len(bc_records)))
+        )
+    )
+    if quiet_rejected:
+        print(f"  {quiet_rejected} quiet candidate(s) rejected after tier-3 "
+              "(decided or tactically loaded); replaced from the pool")
+    if len(quiet_records) < n_quiet:
+        print(f"  quiet quota not met: wanted {n_quiet}, the pool ran out")
+    print(
+        f"explanations: {n - generated}/{n} from /chess-coach, "
+        f"{generated} auto-generated from the drill record"
+        + ("  (run /chess-coach to replace them)" if generated else "")
     )
     return 0
 

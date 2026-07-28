@@ -18,6 +18,8 @@ from ..jsonio import read_json
 
 COLORS = ("white", "black")
 DASH = "—"
+#: below this many immediate rematches the "record" is noise, so it isn't printed.
+MIN_REMATCH_N = 5
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
@@ -56,6 +58,17 @@ def rate_cell(r: dict[str, Any] | None, nd: int = 0) -> str:
     if not r or r.get("rate") is None:
         return DASH
     return f"{pct(r['rate'], nd)} ({r['n']}/{r['d']})"
+
+
+def plural(n: Any, one: str, many: str | None = None) -> str:
+    """``1 loss`` / ``3 losses`` — "1 losses" is the tell of a generated report.
+
+    >>> plural(1, "loss", "losses"), plural(3, "loss", "losses")
+    ('1 loss', '3 losses')
+    >>> plural(1, "game"), plural(0, "game")
+    ('1 game', '0 games')
+    """
+    return f"{n} {one}" if n == 1 else f"{n} {many or one + 's'}"
 
 
 def esc(cell: Any) -> str:
@@ -164,51 +177,120 @@ def _loss_causes(summary: dict[str, Any]) -> list[str]:
         if not c.get("n_losses"):
             out += [f"### As {color}", "", "No losses recorded.", ""]
             continue
-        out += [f"### As {color} — {c['n_losses']} losses in {c['n_games']} games "
+        out += [f"### As {color} — {plural(c['n_losses'], 'loss', 'losses')} in "
+                f"{plural(c['n_games'], 'game')} "
                 f"({pct((c.get('loss_share_of_games') or {}).get('rate'))})", ""]
         rows = [[LOSS_LABELS.get(k, k), str(v["n"]), pct(v["rate"])]
                 for k, v in (c.get("buckets") or {}).items()]
         out += table(["cause", "n", "share of losses"], rows)
-        out.append(f"**The clock ended {rate_cell(c.get('clock_share_raw'))} of your "
-                   f"losses as {color}** (timeout + abandoned, counted across ALL games).")
+        # the two halves of "the clock ended it" are different problems with
+        # different fixes, so they are never summed into one headline
         ab = c.get("abandoned_share") or {}
+        raw = c.get("raw_causes") or {}
+        flagged_n = int(raw.get("timeout", 0)) + int(raw.get("timevsinsufficient", 0))
+        n_losses = c["n_losses"]
+        out.append(
+            f"**Clock-ended losses as {color}, split** (counted across ALL games): "
+            f"**{flagged_n}/{n_losses} ({pct(flagged_n / n_losses if n_losses else None)}) "
+            f"ran out of time** while you were still playing; "
+            f"**{ab.get('n', 0)}/{n_losses} ({pct(ab.get('rate'))}) were abandoned** — "
+            "you left the board. Only the first is time management."
+        )
         if (ab.get("rate") or 0) >= 0.10:
-            out += ["", f"⚠ {ab['n']} of those ({pct(ab['rate'])} of losses) were "
-                        "**abandoned** games — leaving counts as a loss on the clock."]
+            out += ["", f"⚠ Abandonment is {pct(ab['rate'])} of your losses as {color}. "
+                        "No drill fixes that one: finish the games you start."]
         fs = c.get("flag_share") or {}
         if fs.get("d"):
             out += ["", f"Eval split when flagged (from the {fs['d']} engine-analyzed "
                         f"losses): see table above."]
         if (c.get("buckets") or {}).get("loss_unanalyzed"):
             raw = ", ".join(f"{k} {v}" for k, v in (c.get("raw_causes") or {}).items())
-            out += ["", f"Raw chess.com causes (all {c['n_losses']} losses, "
+            out += ["", f"Raw chess.com causes (all "
+                        f"{plural(c['n_losses'], 'loss', 'losses')}, "
                         f"no engine needed): {raw}. "
-                        f"{c['n_losses'] - c['n_losses_analyzed']} loss(es) are not "
-                        "analyzed, so their bucket is unknown."]
+                        f"{plural(c['n_losses'] - c['n_losses_analyzed'], 'loss', 'losses')} "
+                        "not analyzed, so their bucket is unknown."]
         out.append("")
     return out
+
+
+def leak_rate_cell(leak: dict[str, Any]) -> str:
+    """Render a leak's ``rate`` **with its unit**, which differs per leak family.
+
+    The same bare number meant three different things depending on the leak —
+    5.26 blunders per 100 moves, a 0.82 *share* of losses, 3.4 *seconds* burned
+    on a repertoire node — and printing them all as ``rate=…`` invited the
+    reader to compare them. Each family now says what it is.
+    """
+    lid = str(leak.get("leak_id") or "")
+    r = leak.get("rate")
+    if r is None:
+        return "rate=" + DASH
+    if lid.startswith(("abandonment_", "clock_flagging_")):
+        return f"share={pct(r)} of your losses"
+    if lid == "conversion":
+        return f"conversion={pct(r)} of won positions"
+    if lid == "session_tilt":
+        return f"score={pct(r)} from there on"
+    if lid == "premove_discipline":
+        return f"rate={num(r, 2)}/100 premoves"
+    if lid.startswith("time_sink_"):
+        return f"cost={secs(r)} on the next move"
+    if lid.startswith("cat_"):
+        return f"rate={num(r, 2)}/100 moves"
+    return f"rate={num(r, 3)}"
 
 
 def _leak_lines(leaks: list[dict[str, Any]]) -> list[str]:
     out: list[str] = []
     for i, leak in enumerate(leaks, 1):
-        bits = [f"n={leak.get('n')}", f"rate={num(leak.get('rate'), 3)}"]
+        bits = [f"n={leak.get('n')}", leak_rate_cell(leak)]
         if leak.get("punish_rate") is not None:
             bits.append(f"punished={pct(leak['punish_rate'])}")
         if leak.get("peer_multiple") is not None:
             bits.append(f"vs opposition={num(leak['peer_multiple'])}x")
-        out += [f"**{i}. {leak.get('title')}** — {', '.join(bits)}",
+        out += [f"**{i}. {leak.get('title')}** — {', '.join(bits)}", ""]
+        out += _leak_detail(leak)
+        drills = leak.get("drill_categories") or []
+        out += [f"> Habit: {leak.get('habit')}",
                 "",
-                f"> Habit: {leak.get('habit')}",
-                "",
-                f"Drill categories: `{'`, `'.join(leak.get('drill_categories') or [])}`  ·  "
-                f"id: `{leak.get('leak_id')}`",
+                (f"Drill categories: `{'`, `'.join(drills)}`" if drills
+                 else "Drill categories: none — this one is a decision, not a skill")
+                + f"  ·  id: `{leak.get('leak_id')}`",
                 ""]
     return out
 
 
+def _leak_detail(leak: dict[str, Any]) -> list[str]:
+    """One extra sentence for the leaks whose number needs a caveat or a split."""
+    lid = str(leak.get("leak_id") or "")
+    d = leak.get("detail") or {}
+    if lid.startswith("clock_flagging_"):
+        n_an = d.get("eval_split_from_analyzed_losses") or 0
+        if not n_an:
+            return []
+        return [f"Of the {n_an} flagged losses that were engine-analyzed: "
+                f"{d.get('flagged_losing', 0)} were already losing, "
+                f"{d.get('flagged_equal', 0)} equal, "
+                f"{d.get('flagged_ahead_or_winning', 0)} better or winning.", ""]
+    if lid == "conversion":
+        clk = d.get("avg_clock_at_plus3_seconds")
+        m10 = d.get("move10_clock_ahead_score") or {}
+        parts = [f"Won {d.get('won', 0)} of {d.get('reached_plus3', 0)} positions "
+                 f"that reached +3.00."]
+        if clk is not None:
+            parts.append(f"Average clock when you first got there: {secs(clk)} "
+                         f"(n={d.get('avg_clock_at_plus3_n', 0)}).")
+        scores = [f"{c} {pct(v, 1)}" for c, v in m10.items() if v is not None]
+        if scores:
+            parts.append("Score when ahead on the clock at move 10, by color: "
+                         + ", ".join(scores) + ".")
+        return [" ".join(parts), ""]
+    return []
+
+
 def _leaks(summary: dict[str, Any]) -> list[str]:
-    out = ["## Top 3 leaks", ""]
+    out = ["## Top leaks", ""]
     top = summary.get("top_leaks") or {}
     for color in COLORS:
         leaks = top.get(color) or []
@@ -282,7 +364,7 @@ def _sessions(summary: dict[str, Any]) -> list[str]:
     if not s.get("n_games"):
         return []
     out = ["## Sessions & tilt", "",
-           f"{s['n_sessions']} sessions over {s['n_games']} games "
+           f"{plural(s['n_sessions'], 'session')} over {plural(s['n_games'], 'game')} "
            f"(gap ≥ {s.get('gap_seconds', 1200) // 60} min starts a new one; "
            f"avg {s.get('avg_games_per_session')} games/session).", ""]
     out += table(["game # in session", "n games", "score", "blunders/100 moves", "n moves"],
@@ -291,9 +373,14 @@ def _sessions(summary: dict[str, Any]) -> list[str]:
                   for b in s.get("by_index_in_session") or []])
     al, aw, rm = s.get("after_loss") or {}, s.get("after_win") or {}, s.get("rematch") or {}
     out += [f"- after a loss: score {pct(al.get('score'), 1)} (n={al.get('n', 0)})  ·  "
-            f"after a win: score {pct(aw.get('score'), 1)} (n={aw.get('n', 0)})",
-            f"- immediate rematches: {rm.get('wins', 0)}W-{rm.get('losses', 0)}L-"
-            f"{rm.get('draws', 0)}D, score {pct(rm.get('score'), 1)} (n={rm.get('n', 0)})"]
+            f"after a win: score {pct(aw.get('score'), 1)} (n={aw.get('n', 0)})"]
+    # a rematch "record" off two games is a coin flip with a percent sign on it
+    if (rm.get("n") or 0) >= MIN_REMATCH_N:
+        out += [f"- immediate rematches: {rm.get('wins', 0)}W-{rm.get('losses', 0)}L-"
+                f"{rm.get('draws', 0)}D, score {pct(rm.get('score'), 1)} (n={rm.get('n', 0)})"]
+    elif rm.get("n"):
+        out += [f"- immediate rematches: only {plural(rm['n'], 'game')} — "
+                "not enough to report a record."]
     stop = s.get("stop_rule")
     out += [f"- **stop rule: {stop['rule']}**" if stop
             else "- stop rule: not derivable (needs 30+ games and a tail that scores "
@@ -311,11 +398,14 @@ def _premoves(summary: dict[str, Any]) -> list[str]:
         f"- premove rate: {rate_cell(p.get('rate'), 1)} of your moves",
         f"- premove blunder rate: {rate_cell(p.get('premove_blunder_rate'), 1)} "
         f"vs non-premove {rate_cell(p.get('non_premove_blunder_rate'), 1)}",
+        "  - caveat: premoved moves are mostly forced recaptures, so this gap is "
+        "**selection, not safety** — the easy moves are the ones you premove.",
         f"- unsafe premoves: {rate_cell(p.get('unsafe_premove_rate'), 1)} of premoves — "
         f"{p.get('unsafe_premove_definition', '')}",
-        f"- time burned on moves you could have premoved: "
-        f"{num(mp.get('total_seconds'), 1)}s over {mp.get('n', 0)} moves "
-        f"(avg {secs(mp.get('avg_seconds'))})",
+        f"- time you could have premoved away: the "
+        f"{num(mp.get('total_seconds'), 1)}s over {mp.get('n', 0)} forced moves "
+        "counted under **Clock → forced moves** above is the same seconds, "
+        "seen from the premove side.",
         "",
     ]
 
