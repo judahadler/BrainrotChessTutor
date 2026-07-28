@@ -348,14 +348,21 @@ def build_loss_causes(games: Sequence[Game]) -> dict[str, Any]:
         raw = Counter((g.idx.get("loss_cause") or "unknown").lower() for g in losses)
         buckets = Counter(_loss_bucket(g) for g in losses)
         n = len(losses)
+        n_analyzed = sum(1 for g in losses if g.analyzed)
         flagged = sum(buckets[b] for b in FLAG_BUCKETS)
+        raw_clock = sum(v for k, v in raw.items()
+                        if k in ("timeout", "timevsinsufficient", "abandoned"))
         out[color] = {
             "n_games": len(colored),
             "n_losses": n,
-            "n_losses_analyzed": sum(1 for g in losses if g.analyzed),
+            "n_losses_analyzed": n_analyzed,
             "raw_causes": dict(sorted(raw.items())),
             "buckets": {b: rate(buckets[b], n) for b in LOSS_BUCKETS if buckets[b]},
-            "flag_share": rate(flagged, n),
+            # eval split of flagged losses is only knowable for analyzed games
+            "flag_share": rate(flagged, n_analyzed),
+            # clock-ended losses (timeout + abandoned) known for ALL games from raw causes
+            "clock_share_raw": rate(raw_clock, n),
+            "abandoned_share": rate(raw.get("abandoned", 0), n),
             "loss_share_of_games": rate(n, len(colored)),
         }
     out["population"] = "all indexed games (bucket split needs analysis; see loss_unanalyzed)"
@@ -899,21 +906,24 @@ def build_leak_candidates(
     out: dict[str, list[dict[str, Any]]] = {}
     for color in COLORS:
         lc = loss_causes.get(color, {})
-        flag_share = (lc.get("flag_share") or {}).get("rate") or 0.0
+        # dominance is judged on the RAW clock share (known for every game);
+        # the eval split (equal/winning when flagged) only exists for analyzed ones
+        clock_share = (lc.get("clock_share_raw") or {}).get("rate") or 0.0
+        clock_n = (lc.get("clock_share_raw") or {}).get("n") or 0
         flag_n = (lc.get("flag_share") or {}).get("n") or 0
-        boost = 1000.0 if flag_share > FLAG_DOMINANCE else 0.0
+        boost = 1000.0 if clock_share > FLAG_DOMINANCE else 0.0
         cands: list[dict[str, Any]] = []
 
         # -- clock: losing on time -----------------------------------------
-        if flag_n >= 3:
+        if clock_n >= 3:
             b = lc.get("buckets", {})
             eq = (b.get("flagged_equal") or {}).get("n", 0)
             win = (b.get("flagged_winning") or {}).get("n", 0) + (b.get("flagged_better") or {}).get("n", 0)
             cands.append({
                 "leak_id": f"clock_flagging_{color}",
-                "title": "Losing on time in positions you had not lost",
-                "n": flag_n,
-                "rate": round(flag_share, 4),
+                "title": "Losses ending on the clock (timeout or abandoned)",
+                "n": clock_n,
+                "rate": round(clock_share, 4),
                 "punish_rate": 1.0,
                 "peer_multiple": None,
                 "habit": (
@@ -922,8 +932,10 @@ def build_leak_candidates(
                 ),
                 "drill_categories": ["blunder_check", "quiet"],
                 "detail": {"flagged_equal": eq, "flagged_ahead_or_winning": win,
-                           "of_losses": lc.get("n_losses", 0)},
-                "impact": boost + 100.0 * flag_share * (1.0 + (eq + win) / max(flag_n, 1)),
+                           "abandoned": ((lc.get("abandoned_share") or {}).get("n", 0)),
+                           "of_losses": lc.get("n_losses", 0),
+                           "eval_split_from_analyzed_losses": flag_n},
+                "impact": boost + 100.0 * clock_share * (1.0 + (eq + win) / max(flag_n, 1)),
             })
 
         # -- time sinks -----------------------------------------------------

@@ -169,8 +169,16 @@ def _loss_causes(summary: dict[str, Any]) -> list[str]:
         rows = [[LOSS_LABELS.get(k, k), str(v["n"]), pct(v["rate"])]
                 for k, v in (c.get("buckets") or {}).items()]
         out += table(["cause", "n", "share of losses"], rows)
-        out.append(f"**Clock ended {rate_cell(c.get('flag_share'))} of your losses as "
-                   f"{color}.**")
+        out.append(f"**The clock ended {rate_cell(c.get('clock_share_raw'))} of your "
+                   f"losses as {color}** (timeout + abandoned, counted across ALL games).")
+        ab = c.get("abandoned_share") or {}
+        if (ab.get("rate") or 0) >= 0.10:
+            out += ["", f"⚠ {ab['n']} of those ({pct(ab['rate'])} of losses) were "
+                        "**abandoned** games — leaving counts as a loss on the clock."]
+        fs = c.get("flag_share") or {}
+        if fs.get("d"):
+            out += ["", f"Eval split when flagged (from the {fs['d']} engine-analyzed "
+                        f"losses): see table above."]
         if (c.get("buckets") or {}).get("loss_unanalyzed"):
             raw = ", ".join(f"{k} {v}" for k, v in (c.get("raw_causes") or {}).items())
             out += ["", f"Raw chess.com causes (all {c['n_losses']} losses, "
